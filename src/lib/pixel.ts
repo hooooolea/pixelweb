@@ -13,6 +13,9 @@ export interface BeadCount {
 export interface PixelResult {
   canvas: HTMLCanvasElement
   colorCounts: BeadCount[]
+  gridW: number // 实际格数（宽）
+  gridH: number // 实际格数（高）
+  cell: number // 输出画布每格像素
 }
 
 export interface PixelOptions {
@@ -26,6 +29,7 @@ export interface PixelOptions {
   symbols: boolean // 像素块上叠加色号标注
   mirror: boolean // 水平镜像（熨烫前翻转，胶带法单面熔化后正面朝外）
   cleanup: boolean // 清理孤立单豆，并入周围主导色
+  gridWidth?: number // 拼豆模式目标格宽；给了就精确按此格数（pixelSize 反推会差几格）
 }
 
 type RGB = [number, number, number]
@@ -137,6 +141,13 @@ export const PALETTES: Record<Exclude<PaletteId, 'auto'>, { name: string; colors
       { code: 'P208', name: 'Toasted Marshmallow 米白', color: [222, 218, 206] },
     ],
   },
+}
+
+const paletteRgbCache = new Map<Exclude<PaletteId, 'auto'>, RGB[]>()
+function paletteRgbs(id: Exclude<PaletteId, 'auto'>): RGB[] {
+  let v = paletteRgbCache.get(id)
+  if (!v) { v = PALETTES[id].colors.map((c) => c.color); paletteRgbCache.set(id, v) }
+  return v
 }
 
 function colorDist(a: RGB, r: number, g: number, b: number): number {
@@ -320,8 +331,13 @@ export function pixelate(source: HTMLImageElement | HTMLCanvasElement, opts: Pix
   const sh = source instanceof HTMLImageElement ? source.naturalHeight : source.height
   // 大图保护：像素网格上限 1024，超大图自动加大像素块，避免量化卡死浏览器
   const ps = Math.max(opts.pixelSize, Math.ceil(Math.max(sw, sh) / 1024))
-  const pw = Math.max(1, Math.round(sw / ps))
-  const ph = Math.max(1, Math.round(sh / ps))
+  let pw = Math.max(1, Math.round(sw / ps))
+  let ph = Math.max(1, Math.round(sh / ps))
+  if (opts.gridWidth && sw > 0 && sh > 0) {
+    pw = Math.max(1, Math.min(1024, Math.round(opts.gridWidth)))
+    ph = Math.max(1, Math.round((pw * sh) / sw))
+    if (ph > 1024) { ph = 1024; pw = Math.max(1, Math.round((ph * sw) / sh)) }
+  }
 
   // 1. 降采样：拼豆调色板用主导色（防黑边），其余用平滑平均
   const small = document.createElement('canvas')
@@ -343,7 +359,7 @@ export function pixelate(source: HTMLImageElement | HTMLCanvasElement, opts: Pix
   const palette: RGB[] =
     opts.palette === 'auto'
       ? medianCut(img.data, opts.colorCount)
-      : PALETTES[opts.palette].colors.map((c) => c.color)
+      : paletteRgbs(opts.palette)
   applyPalette(img, palette, opts.dither)
 
   // 颜色限制：只保留出现最多的 N 种颜色
@@ -456,7 +472,7 @@ export function pixelate(source: HTMLImageElement | HTMLCanvasElement, opts: Pix
   // 6. 统计颜色数量
   const colorCounts = countColors(img.data)
 
-  return { canvas: out, colorCounts }
+  return { canvas: out, colorCounts, gridW: pw, gridH: ph, cell }
 }
 
 /** 水平镜像翻转（原地）：熨烫前镜像，胶带法单面熔化后光面朝外、图案方向正确 */

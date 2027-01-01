@@ -108,7 +108,19 @@ export default function Home() {
   const [opts, setOpts] = useState<PixelOptions>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('doutugongfang-opts') ?? 'null')
-      if (saved && typeof saved === 'object') return { ...DEFAULTS, ...saved }
+      if (saved && typeof saved === 'object') {
+        const merged = { ...DEFAULTS, ...saved }
+        const ids: PaletteId[] = ['auto', 'mard', 'gameboy', 'nes', 'gray', 'sepia', 'vaporwave', 'perler']
+        if (!ids.includes(merged.palette)) merged.palette = DEFAULTS.palette
+        const clamp = (v: unknown, lo: number, hi: number, d: number) =>
+          typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d
+        merged.pixelSize = clamp(merged.pixelSize, 1, 128, DEFAULTS.pixelSize)
+        merged.colorCount = clamp(merged.colorCount, 2, 32, DEFAULTS.colorCount)
+        merged.maxColors = clamp(merged.maxColors, 0, 290, DEFAULTS.maxColors)
+        for (const k of ['dither', 'grid', 'boardGrid', 'symbols', 'mirror', 'cleanup'] as const)
+          if (typeof merged[k] !== 'boolean') merged[k] = DEFAULTS[k]
+        return merged
+      }
     } catch { /* 忽略损坏的本地设置 */ }
     return { ...DEFAULTS, colorCount: estimateColorCount(sampleImage) }
   })
@@ -151,7 +163,7 @@ export default function Home() {
     // 用 measureText 获取实际宽度（中文全角比英文宽，不能按 0.6 估算）
     let maxLineW = Math.max(...lines.map(l => ctx.measureText(l).width), 1)
     // 文字太长时等比缩小文字大小，避免画布过大导致浏览器卡死
-    while (maxLineW > 6000 && fontSize > 8) {
+    while ((maxLineW > 6000 || lines.length * charH > 8000) && fontSize > 8) {
       fontSize = Math.floor(fontSize * 0.8)
       charH = fontSize * 1.2
       ctx.font = `bold ${fontSize}px "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif`
@@ -240,13 +252,17 @@ export default function Home() {
       return { ...opts, pixelSize: TEXT_SCALE, colorCount: Math.min(opts.colorCount, 8) }
     }
     if (isBeadPalette) {
-      const sw = source instanceof HTMLImageElement ? source.naturalWidth : source.width
-      return { ...opts, pixelSize: Math.max(1, Math.round(sw / gridWidth)) }
+      return { ...opts, gridWidth }
     }
     return opts
-  }, [opts, mode, isBeadPalette, source, gridWidth])
+  }, [opts, mode, isBeadPalette, gridWidth])
   const result = useMemo(() => pixelate(source, pixelOpts), [source, pixelOpts])
   const colorCounts = result.colorCounts
+  // 替代色是 290² 量级计算，只随调色板变，别在每次渲染（含拖滑杆）时重算
+  const substitutions = useMemo(
+    () => (opts.palette === 'auto' ? new Map<string, [number, number, number]>() : getSubstitutions(PALETTES[opts.palette].colors.map((c) => c.color))),
+    [opts.palette],
+  )
 
   useEffect(() => {
     if (!canvasRef.current) return
@@ -275,6 +291,11 @@ export default function Home() {
     const url = URL.createObjectURL(file)
     const img = new Image()
     img.onload = () => {
+      if (!img.naturalWidth || !img.naturalHeight) {
+        URL.revokeObjectURL(url)
+        alert('这张图片读不出来，换一张试试（支持 JPG / PNG / WebP / GIF）')
+        return
+      }
       setUploaded({ img, name: file.name.replace(/\.[^.]+$/, '') })
       setOpts((o) => (o.palette === 'auto' ? { ...o, colorCount: estimateColorCount(img) } : o))
       URL.revokeObjectURL(url)
@@ -299,7 +320,7 @@ export default function Home() {
   const download = useCallback(() => {
     // 文字模式预览原字时下载原字，预览像素/拼豆时下载像素版，所见即所得
     const out0 = mode === 'text' && !textShowPixel ? source : result.canvas
-    const scale = Number(exportScale)
+    const scale = Math.min(Number(exportScale), 8192 / Math.max(out0.width, out0.height))
     const out = document.createElement('canvas')
     out.width = out0.width * scale
     out.height = out0.height * scale
@@ -360,9 +381,9 @@ export default function Home() {
   // A4 分页 PDF：第一页总览+采购清单，后面每页最多 40×40 格带色号，打印照着摆
   const downloadPdf = useCallback(() => {
     const chart = pixelate(source, { ...pixelOpts, symbols: true, grid: true })
-    const cell = 24
-    const gridW = Math.round(chart.canvas.width / cell)
-    const gridH = Math.round(chart.canvas.height / cell)
+    const cell = chart.cell
+    const gridW = chart.gridW
+    const gridH = chart.gridH
     const paletteColors = opts.palette === 'auto' ? [] : PALETTES[opts.palette as Exclude<PaletteId, 'auto'>].colors
     const byKey = new Map(paletteColors.map((c) => [`${c.color[0]},${c.color[1]},${c.color[2]}`, c]))
     const items = chart.colorCounts.map((bc) => ({
@@ -405,6 +426,24 @@ export default function Home() {
       items.slice(0, 45).forEach((item, idx) => {
         const x = 60 + (idx % cols) * colW
         const y = 1100 + Math.floor(idx / cols) * 42
+        ctx.fillStyle = `rgb(${item.color[0]},${item.color[1]},${item.color[2]})`
+        ctx.fillRect(x, y, 30, 30)
+        ctx.strokeStyle = 'rgba(0,0,0,0.2)'
+        ctx.strokeRect(x + 0.5, y + 0.5, 30, 30)
+        ctx.fillStyle = '#1A1A1A'
+        ctx.fillText(`${item.code} × ${item.count}`, x + 42, y + 16)
+      })
+      pages.push(c)
+    }
+    // 采购清单超过总览页 45 色时续页，不能静默丢色
+    for (let start = 45; start < items.length; start += 60) {
+      const { c, ctx } = newPage(`采购清单（续 ${Math.floor(start / 60) + 1}）`)
+      const cols = 3
+      const colW = (PW - 120) / cols
+      ctx.font = '26px "PingFang SC", "Microsoft YaHei", sans-serif'
+      items.slice(start, start + 60).forEach((item, idx) => {
+        const x = 60 + (idx % cols) * colW
+        const y = 140 + Math.floor(idx / cols) * 42
         ctx.fillStyle = `rgb(${item.color[0]},${item.color[1]},${item.color[2]})`
         ctx.fillRect(x, y, 30, 30)
         ctx.strokeStyle = 'rgba(0,0,0,0.2)'
@@ -765,6 +804,7 @@ export default function Home() {
                 setOpts((o) => ({
                   ...o,
                   palette,
+                  maxColors: palette === 'auto' ? o.maxColors : Math.min(o.maxColors, PALETTES[palette].colors.length),
                   colorCount: palette === 'auto' && mode === 'image' ? estimateColorCount(source) : o.colorCount,
                 }))
               }}>
@@ -965,7 +1005,7 @@ export default function Home() {
           {colorCounts.length > 0 && (() => {
             const isAuto = opts.palette === 'auto'
             const palette = isAuto ? colorCounts.map(c => ({ name: '', color: c.color, code: undefined })) : PALETTES[opts.palette as Exclude<PaletteId, 'auto'>].colors
-            const subs = isAuto ? new Map() : getSubstitutions(palette.map(c => c.color))
+            const subs = substitutions
             const paletteByKey = new Map(palette.map(c => [`${c.color[0]},${c.color[1]},${c.color[2]}`, c]))
             return (
             <div className="rounded-2xl border border-[#E5E0D8] dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-5 shadow-[0_2px_16px_rgba(120,90,40,0.06)] dark:shadow-none">
