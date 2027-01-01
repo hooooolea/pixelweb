@@ -157,8 +157,10 @@ export default function Home() {
       ctx.font = `bold ${fontSize}px "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif`
       maxLineW = Math.max(...lines.map(l => ctx.measureText(l).width), 1)
     }
-    c.width = Math.max(1, Math.ceil(maxLineW + fontSize * 0.5))
-    c.height = Math.max(1, Math.ceil(lines.length * charH + fontSize * 0.5))
+    // 画布尺寸对齐到 TEXT_SCALE 的整数倍，否则像素化时边缘格子宽度不均、字母被切
+    const snap = (v: number) => Math.max(TEXT_SCALE, Math.ceil(v / TEXT_SCALE) * TEXT_SCALE)
+    c.width = snap(maxLineW + fontSize * 0.5)
+    c.height = snap(lines.length * charH + fontSize * 0.5)
     // 注意：改 canvas 宽高会重置全部 ctx 状态（字体、对齐方式都回到默认），
     // 必须在 resize 之后重新设置字体，否则文字会按默认 10px 画出来。
     ctx.font = `bold ${fontSize}px "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif`
@@ -167,10 +169,10 @@ export default function Home() {
     ctx.clearRect(0, 0, c.width, c.height)
     ctx.textBaseline = 'middle'
     ctx.textAlign = 'center'
-    const centerX = c.width / 2
+    const centerX = Math.round(c.width / 2 / TEXT_SCALE) * TEXT_SCALE
     const lineH = charH
     // 文本块（lines*charH）在画布内垂直居中：画布高度多出的 0.5*fontSize 上下各分一半
-    const topPad = fontSize * 0.25
+    const topPad = Math.round((fontSize * 0.25) / TEXT_SCALE) * TEXT_SCALE
     if (palette.length > 1) {
       // 用文本哈希决定起始偏移，让彩虹等文字配色结果可复现
       let seed = 0
