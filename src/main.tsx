@@ -1,13 +1,11 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { BrowserRouter } from 'react-router'
 import './index.css'
-import App from './App.tsx'
+import Home from './pages/Home.tsx'
 
+// 单页工具，不需要路由库
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <BrowserRouter basename="/pixelweb">
-      <App />
-    </BrowserRouter>
+    <Home />
   </StrictMode>,
 )

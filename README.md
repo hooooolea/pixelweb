@@ -3,7 +3,7 @@
 <p align="center">图片转像素画 · 拼豆图纸生成器 · 纯本地处理</p>
 
 <p align="center">
-  <a href="https://ejuerz.com/pixelweb/">在线使用</a>
+  <a href="https://ejuerz.com/pixelweb/"><b>在线使用（免费，无需注册）</b></a>
   ·
   <a href="README-en.md">English</a>
 </p>
@@ -17,22 +17,28 @@
 ## 核心功能
 
 - 上传任意图片，一键转为像素画
-- 7 种调色板：自动提取 / Game Boy / NES / 灰阶 / 复古棕褐 / 蒸汽波 / 拼豆 Perler
+- 8 种调色板：拼豆 MARD（290 色）/ 拼豆 Perler / 自动提取 / Game Boy / NES / 灰阶 / 复古棕褐 / 蒸汽波
 - 像素块 2px–64px 可调
 - Floyd–Steinberg 抖动纹理
 - 像素网格线覆盖
 - 深色 / 浅色主题切换，自动记忆
 - 纯本地处理，图片不上传任何服务器
 - 导出 PNG（1x / 2x / 4x）
+- 文字模式：输入文字直接生成像素字，6 种配色
 
 ## 拼豆模式
 
-选择 **拼豆 Perler** 调色板后可用以下功能，颜色值来自 [Perler 官方色卡](https://oneimage.co/blogs/bead-brands-color-guide/)：
+选择 **拼豆 MARD** 或 **拼豆 Perler** 调色板后可用以下功能。MARD 色卡数据来自开源项目 [maxcleme/beadcolors](https://github.com/maxcleme/beadcolors)（MIT），屏幕色值为社区采样参考，实物以色卡为准：
 
 - **珠子数量统计** — 自动计算每种颜色需要多少颗珠子，附带百分比
 - **限定用色** — 拖滑块限制颜色数量，手头只有几色也能拼
 - **缺色替换** — 每种颜色标注最接近的替代色，缺货不慌
 - **底板预览** — 叠加 29×29 标准拼豆底板网格，显示板位坐标
+- **色号标注** — 每格叠加真实品牌色号（如 MARD 的 A1、B12），深浅色自动切换黑白字
+- **图纸宽度按格数选** — 29 格一块底板，1–4 板快捷档位
+- **完整图纸导出** — 一张 PNG 包含色号网格 + 图例 + 每色豆量清单，照着摆、照着买
+- **主导色采样** — 每格取出现最多的颜色，边缘不混黑边
+- **裁剪与去背景** — 常用比例中心裁剪，纯色背景一键去除
 
 ## 技术栈
 
@@ -50,4 +56,4 @@ npm run build  # → dist/
 
 ## License
 
-MIT · Made by [ejuer](https://ejuerz.com)
+[MIT](LICENSE) · Made by [ejuer](https://ejuerz.com)

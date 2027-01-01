@@ -1,6 +1,8 @@
 // 像素化处理引擎：降采样、调色板量化、抖动算法
 
-export type PaletteId = 'auto' | 'gameboy' | 'nes' | 'gray' | 'sepia' | 'vaporwave' | 'perler'
+import { MARD_COLORS } from './mard'
+
+export type PaletteId = 'auto' | 'mard' | 'gameboy' | 'nes' | 'gray' | 'sepia' | 'vaporwave' | 'perler'
 
 export interface BeadCount {
   color: RGB
@@ -22,6 +24,8 @@ export interface PixelOptions {
   maxColors: number // 0=不限制，>0 时只使用出现最多的 N 种颜色
   boardGrid: boolean // 拼豆底板 29×29 网格
   symbols: boolean // 像素块上叠加色号标注
+  mirror: boolean // 水平镜像（熨烫前翻转，胶带法单面熔化后正面朝外）
+  cleanup: boolean // 清理孤立单豆，并入周围主导色
 }
 
 type RGB = [number, number, number]
@@ -33,6 +37,10 @@ export interface PaletteColor {
 }
 
 export const PALETTES: Record<Exclude<PaletteId, 'auto'>, { name: string; colors: PaletteColor[] }> = {
+  mard: {
+    name: '拼豆 MARD',
+    colors: MARD_COLORS,
+  },
   gameboy: {
     name: 'Game Boy',
     colors: [
@@ -139,7 +147,17 @@ function colorDist(a: RGB, r: number, g: number, b: number): number {
   return dr * dr * 0.299 + dg * dg * 0.587 + db * db * 0.114
 }
 
+const nearestCache = new WeakMap<RGB[], Map<number, RGB>>()
+
 function nearestColor(palette: RGB[], r: number, g: number, b: number): RGB {
+  let cache = nearestCache.get(palette)
+  if (!cache) {
+    cache = new Map()
+    nearestCache.set(palette, cache)
+  }
+  const key = (r << 16) | (g << 8) | b
+  const hit = cache.get(key)
+  if (hit) return hit
   let best = palette[0]
   let bestD = Infinity
   for (const c of palette) {
@@ -149,6 +167,7 @@ function nearestColor(palette: RGB[], r: number, g: number, b: number): RGB {
       best = c
     }
   }
+  cache.set(key, best)
   return best
 }
 
@@ -299,20 +318,28 @@ export function applyPalette(img: ImageData, palette: RGB[], dither: boolean): v
 export function pixelate(source: HTMLImageElement | HTMLCanvasElement, opts: PixelOptions): PixelResult {
   const sw = source instanceof HTMLImageElement ? source.naturalWidth : source.width
   const sh = source instanceof HTMLImageElement ? source.naturalHeight : source.height
-  const pw = Math.max(1, Math.round(sw / opts.pixelSize))
-  const ph = Math.max(1, Math.round(sh / opts.pixelSize))
+  // 大图保护：像素网格上限 1024，超大图自动加大像素块，避免量化卡死浏览器
+  const ps = Math.max(opts.pixelSize, Math.ceil(Math.max(sw, sh) / 1024))
+  const pw = Math.max(1, Math.round(sw / ps))
+  const ph = Math.max(1, Math.round(sh / ps))
 
-  // 1. 降采样
+  // 1. 降采样：拼豆调色板用主导色（防黑边），其余用平滑平均
   const small = document.createElement('canvas')
   small.width = pw
   small.height = ph
   const sctx = small.getContext('2d')!
-  sctx.imageSmoothingEnabled = true
-  sctx.imageSmoothingQuality = 'high'
-  sctx.drawImage(source, 0, 0, pw, ph)
+  let img: ImageData
+  if (opts.palette === 'mard' || opts.palette === 'perler') {
+    img = dominantDownsample(source, pw, ph)
+    sctx.putImageData(img, 0, 0)
+  } else {
+    sctx.imageSmoothingEnabled = true
+    sctx.imageSmoothingQuality = 'high'
+    sctx.drawImage(source, 0, 0, pw, ph)
+    img = sctx.getImageData(0, 0, pw, ph)
+  }
 
   // 2. 量化
-  const img = sctx.getImageData(0, 0, pw, ph)
   const palette: RGB[] =
     opts.palette === 'auto'
       ? medianCut(img.data, opts.colorCount)
@@ -327,35 +354,43 @@ export function pixelate(source: HTMLImageElement | HTMLCanvasElement, opts: Pix
     remapToColors(img, topColors)
   }
 
+  // 2.5 清理孤立豆 + 镜像翻转：在小图（格子级）上做，
+  // 这样预览、PNG 图纸、PDF、图片下载走同一条管线，结果必然一致；
+  // 色号标注在翻转之后绘制，文字不会被镜像。
+  if (opts.cleanup) cleanupStrayBeads(img)
+  if (opts.mirror) flipHorizontal(img)
+
   sctx.putImageData(img, 0, 0)
 
-  // 3. 最近邻放大
+  // 3. 最近邻放大。开色号标注时把格子放大到至少 24px，
+  // 否则 P181 这类色号塞不进小格子，标注等于没标。
+  const cell = opts.symbols ? Math.max(ps, 24) : ps
   const out = document.createElement('canvas')
-  out.width = pw * opts.pixelSize
-  out.height = ph * opts.pixelSize
+  out.width = pw * cell
+  out.height = ph * cell
   const octx = out.getContext('2d')!
   octx.imageSmoothingEnabled = false
   octx.drawImage(small, 0, 0, out.width, out.height)
 
   // 4. 网格线
-  if (opts.grid && opts.pixelSize >= 6) {
+  if (opts.grid && cell >= 6) {
     octx.strokeStyle = 'rgba(0,0,0,0.18)'
     octx.lineWidth = 1
     octx.beginPath()
     for (let x = 0; x <= pw; x++) {
-      octx.moveTo(x * opts.pixelSize + 0.5, 0)
-      octx.lineTo(x * opts.pixelSize + 0.5, out.height)
+      octx.moveTo(x * cell + 0.5, 0)
+      octx.lineTo(x * cell + 0.5, out.height)
     }
     for (let y = 0; y <= ph; y++) {
-      octx.moveTo(0, y * opts.pixelSize + 0.5)
-      octx.lineTo(out.width, y * opts.pixelSize + 0.5)
+      octx.moveTo(0, y * cell + 0.5)
+      octx.lineTo(out.width, y * cell + 0.5)
     }
     octx.stroke()
   }
 
   // 5. 拼豆底板网格 (29×29)
-  if (opts.boardGrid) {
-    const boardSize = 29 * opts.pixelSize
+  if (opts.boardGrid && (opts.palette === 'perler' || opts.palette === 'mard')) {
+    const boardSize = 29 * cell
     // 底板边界
     octx.strokeStyle = 'rgba(255,140,0,0.5)'
     octx.lineWidth = 2
@@ -374,7 +409,7 @@ export function pixelate(source: HTMLImageElement | HTMLCanvasElement, opts: Pix
     // 底板数量标注
     const bxCount = Math.ceil(out.width / boardSize)
     const byCount = Math.ceil(out.height / boardSize)
-    octx.font = `${Math.max(10, opts.pixelSize * 0.8)}px monospace`
+    octx.font = `${Math.max(10, cell * 0.8)}px monospace`
     octx.fillStyle = 'rgba(255,140,0,0.8)'
     octx.textAlign = 'center'
     for (let bx = 0; bx < bxCount; bx++) {
@@ -382,34 +417,38 @@ export function pixelate(source: HTMLImageElement | HTMLCanvasElement, opts: Pix
         octx.fillText(
           `${bx + 1},${by + 1}`,
           bx * boardSize + boardSize / 2,
-          by * boardSize + boardSize / 2 + Math.max(4, opts.pixelSize * 0.3)
+          by * boardSize + boardSize / 2 + Math.max(4, cell * 0.3)
         )
       }
     }
   }
 
-  // 5.5 色号标注
-  if (opts.symbols && opts.pixelSize >= 4) {
-    const colorIndex = new Map<string, number>()
-    palette.forEach((c, i) => colorIndex.set(`${c[0]},${c[1]},${c[2]}`, i + 1))
+  // 5.5 色号标注：拼豆调色板显示真色号（如 P18），其他调色板显示序号
+  if (opts.symbols) {
+    const paletteColors = opts.palette === 'auto' ? [] : PALETTES[opts.palette].colors
+    const labelByKey = new Map<string, string>()
+    palette.forEach((c, i) => {
+      const code = paletteColors[i]?.code
+      labelByKey.set(`${c[0]},${c[1]},${c[2]}`, code ?? String(i + 1))
+    })
     const sdata = sctx.getImageData(0, 0, pw, ph)
     octx.textAlign = 'center'
     octx.textBaseline = 'middle'
-    const fontSize = Math.max(7, opts.pixelSize * 0.55)
-    octx.font = `bold ${fontSize}px monospace`
-    // 决定文字颜色：亮色背景用深色文字，暗色背景用白色文字
     for (let py = 0; py < ph; py++) {
       for (let px = 0; px < pw; px++) {
         const pi = (py * pw + px) * 4
         const d = sdata.data
-        const key = `${d[pi]},${d[pi + 1]},${d[pi + 2]}`
-        const idx = colorIndex.get(key)
-        if (idx === undefined) continue
-        const cx = px * opts.pixelSize + opts.pixelSize / 2
-        const cy = py * opts.pixelSize + opts.pixelSize / 2
+        if (d[pi + 3] < 128) continue
+        const label = labelByKey.get(`${d[pi]},${d[pi + 1]},${d[pi + 2]}`)
+        if (label === undefined) continue
+        // 字号按标签长度自适应，保证塞进格子
+        const fontSize = Math.min(cell * 0.55, (cell * 0.92) / (label.length * 0.62))
+        octx.font = `bold ${Math.max(6, fontSize)}px monospace`
+        const cx = px * cell + cell / 2
+        const cy = py * cell + cell / 2
         const lum = d[pi] * 0.299 + d[pi + 1] * 0.587 + d[pi + 2] * 0.114
         octx.fillStyle = lum > 128 ? 'rgba(0,0,0,0.75)' : 'rgba(255,255,255,0.85)'
-        octx.fillText(String(idx), cx, cy)
+        octx.fillText(label, cx, cy)
       }
     }
   }
@@ -418,6 +457,71 @@ export function pixelate(source: HTMLImageElement | HTMLCanvasElement, opts: Pix
   const colorCounts = countColors(img.data)
 
   return { canvas: out, colorCounts }
+}
+
+/** 水平镜像翻转（原地）：熨烫前镜像，胶带法单面熔化后光面朝外、图案方向正确 */
+export function flipHorizontal(img: ImageData): void {
+  const { data, width, height } = img
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width >> 1; x++) {
+      const a = (y * width + x) * 4
+      const b = (y * width + (width - 1 - x)) * 4
+      for (let k = 0; k < 4; k++) {
+        const t = data[a + k]
+        data[a + k] = data[b + k]
+        data[b + k] = t
+      }
+    }
+  }
+}
+
+/**
+ * 清理孤立单豆：四邻（上下左右）全是异色的单颗豆并入周围主导色。
+ * 这类豆多是量化噪声，留着要多买一包豆、拼出来还显脏。
+ * 保护规则：与周围主导色亮度差 > 70 的不清理——深色描边/嘴巴/眼线
+ * 和亮色眼高光都是有意细节（与主导色降采样的细线条保护同一阈值）。
+ * 基于快照单趟判定，避免连锁吞掉相邻细节。
+ */
+export function cleanupStrayBeads(img: ImageData): void {
+  const { data, width, height } = img
+  const src = new Uint8ClampedArray(data)
+  const lum = (i: number) => src[i] * 0.299 + src[i + 1] * 0.587 + src[i + 2] * 0.114
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4
+      if (src[i + 3] < 128) continue
+      const neighbors: number[] = []
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+        const nx = x + dx
+        const ny = y + dy
+        if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue
+        const j = (ny * width + nx) * 4
+        if (src[j + 3] < 128) continue
+        neighbors.push(j)
+      }
+      // 边缘/透明邻居太多时不判定，避免啃掉轮廓上的豆
+      if (neighbors.length < 3) continue
+      const same = neighbors.some(
+        (j) => src[j] === src[i] && src[j + 1] === src[i + 1] && src[j + 2] === src[i + 2],
+      )
+      if (same) continue
+      // 周围主导色（出现最多的邻居颜色）
+      const tally = new Map<string, { n: number; j: number }>()
+      for (const j of neighbors) {
+        const key = `${src[j]},${src[j + 1]},${src[j + 2]}`
+        const e = tally.get(key)
+        if (e) e.n++
+        else tally.set(key, { n: 1, j })
+      }
+      let dom: { n: number; j: number } | null = null
+      for (const e of tally.values()) if (!dom || e.n > dom.n) dom = e
+      if (!dom) continue
+      if (Math.abs(lum(i) - lum(dom.j)) > 70) continue
+      data[i] = src[dom.j]
+      data[i + 1] = src[dom.j + 1]
+      data[i + 2] = src[dom.j + 2]
+    }
+  }
 }
 
 /** 将图像重新映射到指定的颜色列表 */
@@ -562,5 +666,156 @@ export function createSampleImage(): HTMLCanvasElement {
   bird(w * 0.38, h * 0.22, 0.7)
   bird(w * 0.56, h * 0.18, 0.85)
 
+  return c
+}
+
+/** 主导色降采样：每格取出现最多的量化色，而不是平均色，避免边缘混出黑边/灰边 */
+export function dominantDownsample(
+  source: HTMLImageElement | HTMLCanvasElement,
+  pw: number,
+  ph: number,
+): ImageData {
+  const sw = source instanceof HTMLImageElement ? source.naturalWidth : source.width
+  const sh = source instanceof HTMLImageElement ? source.naturalHeight : source.height
+  const cap = 1600
+  const scale = Math.min(1, cap / Math.max(sw, sh))
+  const w = Math.max(pw, Math.round(sw * scale))
+  const h = Math.max(ph, Math.round(sh * scale))
+  const c = document.createElement('canvas')
+  c.width = w
+  c.height = h
+  const ctx = c.getContext('2d', { willReadFrequently: true })!
+  ctx.drawImage(source, 0, 0, w, h)
+  const data = ctx.getImageData(0, 0, w, h).data
+  const out = new ImageData(pw, ph)
+  for (let gy = 0; gy < ph; gy++) {
+    for (let gx = 0; gx < pw; gx++) {
+      const x0 = Math.floor((gx * w) / pw)
+      const x1 = Math.max(x0 + 1, Math.floor(((gx + 1) * w) / pw))
+      const y0 = Math.floor((gy * h) / ph)
+      const y1 = Math.max(y0 + 1, Math.floor(((gy + 1) * h) / ph))
+      const hist = new Map<number, { n: number; r: number; g: number; b: number }>()
+      let transparent = 0
+      let total = 0
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const i = (y * w + x) * 4
+          total++
+          if (data[i + 3] < 128) {
+            transparent++
+            continue
+          }
+          const key = ((data[i] >> 4) << 8) | ((data[i + 1] >> 4) << 4) | (data[i + 2] >> 4)
+          const e = hist.get(key)
+          if (e) {
+            e.n++
+            e.r += data[i]
+            e.g += data[i + 1]
+            e.b += data[i + 2]
+          } else {
+            hist.set(key, { n: 1, r: data[i], g: data[i + 1], b: data[i + 2] })
+          }
+        }
+      }
+      const oi = (gy * pw + gx) * 4
+      if (transparent > total / 2 || hist.size === 0) {
+        out.data[oi + 3] = 0
+        continue
+      }
+      let best: { n: number; r: number; g: number; b: number } | null = null
+      for (const e of hist.values()) if (!best || e.n > best.n) best = e
+      // 细线条保护：嘴巴、眼线这类深色细线在格子里占少数，主导色会把它们投票投没。
+      // 若格内有相当比例的深色像素且与主导色亮度差明显，优先保留深色。
+      const lum = (e: { r: number; g: number; b: number; n: number }) =>
+        (e.r / e.n) * 0.299 + (e.g / e.n) * 0.587 + (e.b / e.n) * 0.114
+      let darkest: { n: number; r: number; g: number; b: number } | null = null
+      for (const e of hist.values()) {
+        if (e.n / total < 0.12) continue
+        if (!darkest || lum(e) < lum(darkest)) darkest = e
+      }
+      if (darkest && best && lum(best) - lum(darkest) > 70) best = darkest
+      out.data[oi] = Math.round(best!.r / best!.n)
+      out.data[oi + 1] = Math.round(best!.g / best!.n)
+      out.data[oi + 2] = Math.round(best!.b / best!.n)
+      out.data[oi + 3] = 255
+    }
+  }
+  return out
+}
+
+/** 去背景：从四边洪水填充，把与边缘连通的近似纯色背景变透明 */
+export function removeBackground(
+  source: HTMLImageElement | HTMLCanvasElement,
+  tolerance = 32,
+): HTMLCanvasElement {
+  const sw = source instanceof HTMLImageElement ? source.naturalWidth : source.width
+  const sh = source instanceof HTMLImageElement ? source.naturalHeight : source.height
+  const cap = 1600
+  const scale = Math.min(1, cap / Math.max(sw, sh))
+  const w = Math.max(1, Math.round(sw * scale))
+  const h = Math.max(1, Math.round(sh * scale))
+  const c = document.createElement('canvas')
+  c.width = w
+  c.height = h
+  const ctx = c.getContext('2d', { willReadFrequently: true })!
+  ctx.drawImage(source, 0, 0, w, h)
+  const img = ctx.getImageData(0, 0, w, h)
+  const d = img.data
+  // 背景参考色 = 四角平均
+  const corners = [0, (w - 1) * 4, (h - 1) * w * 4, ((h - 1) * w + w - 1) * 4]
+  const bg = [0, 1, 2].map(
+    (k) => corners.reduce((s, i) => s + d[i + k], 0) / corners.length,
+  )
+  const seen = new Uint8Array(w * h)
+  const stack: number[] = []
+  const push = (x: number, y: number) => {
+    if (x < 0 || x >= w || y < 0 || y >= h) return
+    const p = y * w + x
+    if (seen[p]) return
+    const i = p * 4
+    const dist =
+      Math.abs(d[i] - bg[0]) + Math.abs(d[i + 1] - bg[1]) + Math.abs(d[i + 2] - bg[2])
+    if (dist > tolerance * 3) return
+    seen[p] = 1
+    stack.push(p)
+  }
+  for (let x = 0; x < w; x++) {
+    push(x, 0)
+    push(x, h - 1)
+  }
+  for (let y = 0; y < h; y++) {
+    push(0, y)
+    push(w - 1, y)
+  }
+  while (stack.length) {
+    const p = stack.pop()!
+    d[p * 4 + 3] = 0
+    const x = p % w
+    const y = (p / w) | 0
+    push(x + 1, y)
+    push(x - 1, y)
+    push(x, y + 1)
+    push(x, y - 1)
+  }
+  ctx.putImageData(img, 0, 0)
+  return c
+}
+
+/** 中心裁剪到指定宽高比（ratio = 宽/高，0 表示不裁） */
+export function cropToRatio(
+  source: HTMLImageElement | HTMLCanvasElement,
+  ratio: number,
+): HTMLCanvasElement {
+  const sw = source instanceof HTMLImageElement ? source.naturalWidth : source.width
+  const sh = source instanceof HTMLImageElement ? source.naturalHeight : source.height
+  let cw = sw
+  let ch = sh
+  if (sw / sh > ratio) cw = Math.round(sh * ratio)
+  else ch = Math.round(sw / ratio)
+  const c = document.createElement('canvas')
+  c.width = cw
+  c.height = ch
+  const ctx = c.getContext('2d')!
+  ctx.drawImage(source, (sw - cw) / 2, (sh - ch) / 2, cw, ch, 0, 0, cw, ch)
   return c
 }
