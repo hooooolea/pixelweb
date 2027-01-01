@@ -262,7 +262,7 @@ export const MARD_COLORS: PaletteColor[] = [
   { code: 'R8', name: 'MARD R8', color: [27, 96, 195] },
   { code: 'R9', name: 'MARD R9', color: [154, 86, 180] },
   { code: 'R10', name: 'MARD R10', color: [255, 219, 77] },
-  { code: 'R11', name: 'MARD R11', color: [255, 235, 250] },
+  { code: 'R11', name: 'MARD R11', color: [255, 235, 251] }, // #FFEBFB，与 Q4 #FFEBFA 仅差蓝通道 1，勿合并：按 RGB 建 Map 时会互相覆盖
   { code: 'R12', name: 'MARD R12', color: [216, 213, 206] },
   { code: 'R13', name: 'MARD R13', color: [85, 81, 76] },
   { code: 'R14', name: 'MARD R14', color: [158, 228, 223] },

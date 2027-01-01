@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Slider } from '@/components/ui/slider'
 import { Switch } from '@/components/ui/switch'
@@ -256,7 +256,11 @@ export default function Home() {
     }
     return opts
   }, [opts, mode, isBeadPalette, gridWidth])
-  const result = useMemo(() => pixelate(source, pixelOpts), [source, pixelOpts])
+  // 拖滑杆时 opts/gridWidth 每帧变，pixelate 是全量重算。预览走 deferred 值：
+  // 拖动中 React 可丢弃中间帧、只算最新，结果与直接算一致；下载仍用即时 pixelOpts。
+  const deferredPixelOpts = useDeferredValue(pixelOpts)
+  const deferredSource = useDeferredValue(source)
+  const result = useMemo(() => pixelate(deferredSource, deferredPixelOpts), [deferredSource, deferredPixelOpts])
   const colorCounts = result.colorCounts
   // 替代色是 290² 量级计算，只随调色板变，别在每次渲染（含拖滑杆）时重算
   const substitutions = useMemo(
@@ -285,6 +289,29 @@ export default function Home() {
     ctx.imageSmoothingEnabled = false
     ctx.drawImage(outCanvas, 0, 0, view.width, view.height)
   }, [source, result, showOriginal, mode, textShowPixel, cropping, rawImage])
+
+  // 画布手势：裁剪模式下鼠标/触摸共用框选；非裁剪时按住看原图
+  const canvasPress = (el: HTMLCanvasElement, clientX: number, clientY: number) => {
+    if (mode !== 'image') return
+    if (cropping) {
+      const r = el.getBoundingClientRect()
+      dragStartRef.current = { x: (clientX - r.left) / r.width, y: (clientY - r.top) / r.height }
+    } else setShowOriginal(true)
+  }
+  const canvasDrag = (el: HTMLCanvasElement, clientX: number, clientY: number) => {
+    if (!cropping || !dragStartRef.current) return
+    const r = el.getBoundingClientRect()
+    const x = (clientX - r.left) / r.width
+    const y = (clientY - r.top) / r.height
+    const s = dragStartRef.current
+    setCropRect({
+      x: Math.max(0, Math.min(s.x, x)),
+      y: Math.max(0, Math.min(s.y, y)),
+      w: Math.abs(x - s.x),
+      h: Math.abs(y - s.y),
+    })
+  }
+  const canvasRelease = () => { dragStartRef.current = null; if (mode === 'image') setShowOriginal(false) }
 
   const loadFile = useCallback((file: File) => {
     if (!file.type.startsWith('image/')) return
@@ -1075,32 +1102,16 @@ export default function Home() {
           {(
             <canvas
               ref={canvasRef}
-              className="relative z-10 m-6 max-h-[70vh] max-w-[calc(100%-3rem)] select-none rounded-md shadow-[0_12px_40px_rgba(60,40,10,0.25)] ring-1 ring-black/10 dark:shadow-[0_12px_40px_rgba(0,0,0,0.6)] dark:ring-white/10"
-              style={{ imageRendering: 'pixelated' }}
-              onMouseDown={(e) => {
-                if (mode !== 'image') return
-                if (cropping) {
-                  const r = e.currentTarget.getBoundingClientRect()
-                  dragStartRef.current = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height }
-                } else setShowOriginal(true)
-              }}
-              onMouseMove={(e) => {
-                if (!cropping || !dragStartRef.current) return
-                const r = e.currentTarget.getBoundingClientRect()
-                const x = (e.clientX - r.left) / r.width
-                const y = (e.clientY - r.top) / r.height
-                const s = dragStartRef.current
-                setCropRect({
-                  x: Math.max(0, Math.min(s.x, x)),
-                  y: Math.max(0, Math.min(s.y, y)),
-                  w: Math.abs(x - s.x),
-                  h: Math.abs(y - s.y),
-                })
-              }}
-              onMouseUp={() => { dragStartRef.current = null; if (mode === 'image') setShowOriginal(false) }}
+              className="relative z-10 m-6 max-h-[70vh] max-w-[calc(100%-3rem)] select-none rounded-md  shadow-[0_12px_40px_rgba(60,40,10,0.25)] ring-1 ring-black/10 dark:shadow-[0_12px_40px_rgba(0,0,0,0.6)] dark:ring-white/10"
+              style={{ imageRendering: 'pixelated', touchAction: cropping ? 'none' : 'auto' }}
+              onMouseDown={(e) => canvasPress(e.currentTarget, e.clientX, e.clientY)}
+              onMouseMove={(e) => canvasDrag(e.currentTarget, e.clientX, e.clientY)}
+              onMouseUp={canvasRelease}
               onMouseLeave={() => mode === 'image' && setShowOriginal(false)}
-              onTouchStart={() => mode === 'image' && setShowOriginal(true)}
-              onTouchEnd={() => mode === 'image' && setShowOriginal(false)}
+              onTouchStart={(e) => { const t0 = e.touches[0]; if (t0) canvasPress(e.currentTarget, t0.clientX, t0.clientY) }}
+              onTouchMove={(e) => { const t0 = e.touches[0]; if (t0 && cropping) { e.preventDefault(); canvasDrag(e.currentTarget, t0.clientX, t0.clientY) } }}
+              onTouchEnd={canvasRelease}
+              onTouchCancel={canvasRelease}
             />
           )}
 
