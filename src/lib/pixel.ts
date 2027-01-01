@@ -16,6 +16,10 @@ export interface PixelResult {
   gridW: number // 实际格数（宽）
   gridH: number // 实际格数（高）
   cell: number // 输出画布每格像素
+  // 单一数据源：长度 gridW*gridH，每格是 palette 下标，-1 = 空（透明/无豆）。
+  // 手动编辑、预览、计数、导出全部从 cells 派生，不再各自重算。
+  cells: Int16Array
+  palette: PaletteColor[] // 本次生成实际用的调色板（auto = medianCut 提取色）
 }
 
 export interface PixelOptions {
@@ -356,13 +360,16 @@ export function pixelate(source: HTMLImageElement | HTMLCanvasElement, opts: Pix
   }
 
   // 2. 量化
-  const palette: RGB[] =
+  const paletteColors: PaletteColor[] =
     opts.palette === 'auto'
-      ? medianCut(img.data, opts.colorCount)
-      : paletteRgbs(opts.palette)
+      ? medianCut(img.data, opts.colorCount).map((color, i) => ({ name: `自动色 ${i + 1}`, color }))
+      : PALETTES[opts.palette].colors
+  // 固定调色板复用缓存的 RGB 数组，让 nearestColor 的 WeakMap 缓存跨次命中
+  const palette: RGB[] =
+    opts.palette === 'auto' ? paletteColors.map((c) => c.color) : paletteRgbs(opts.palette)
   applyPalette(img, palette, opts.dither)
 
-  // 颜色限制：只保留出现最多的 N 种颜色
+  // 颜色限制：只保留出现最多的 N 种颜色（remap 后颜色仍在 palette 内）
   if (opts.maxColors > 0 && opts.maxColors < palette.length) {
     const topColors = countColors(img.data)
       .slice(0, opts.maxColors)
@@ -370,42 +377,120 @@ export function pixelate(source: HTMLImageElement | HTMLCanvasElement, opts: Pix
     remapToColors(img, topColors)
   }
 
-  // 2.5 清理孤立豆 + 镜像翻转：在小图（格子级）上做，
-  // 这样预览、PNG 图纸、PDF、图片下载走同一条管线，结果必然一致；
-  // 色号标注在翻转之后绘制，文字不会被镜像。
+  // 2.5 清理孤立豆：在小图（格子级）上做，之后提取 cells 作为单一数据源。
+  // 镜像不在这里翻转小图：Home 传 mirror:false，镜像改成渲染期对 cells 的
+  // flipCells 变换，编辑存在未镜像坐标里，开关镜像不丢编辑；
+  // 色号标注在渲染时绘制，文字不会被镜像，与旧行为等价。
+  // （pixelate 自身仍支持 mirror:true：返回的 cells/canvas/counts 一并镜像。）
   if (opts.cleanup) cleanupStrayBeads(img)
-  if (opts.mirror) flipHorizontal(img)
 
-  sctx.putImageData(img, 0, 0)
+  const extracted = extractCells(img, paletteColors)
+  const cells = opts.mirror ? flipCells(extracted, pw, ph) : extracted
 
-  // 3. 最近邻放大。开色号标注时把格子放大到至少 24px，
+  // 3. 渲染。开色号标注时把格子放大到至少 24px，
   // 否则 P181 这类色号塞不进小格子，标注等于没标。
   const cell = opts.symbols ? Math.max(ps, 24) : ps
+  const canvas = renderCells(cells, pw, ph, paletteColors, {
+    cell,
+    grid: opts.grid,
+    boardGrid: opts.boardGrid,
+    symbols: opts.symbols,
+    beadPalette: opts.palette === 'perler' || opts.palette === 'mard',
+  })
+
+  return { canvas, colorCounts: countCells(cells, paletteColors), gridW: pw, gridH: ph, cell, cells, palette: paletteColors }
+}
+
+/** 量化后的小图 → cells：按 RGB 查 palette 下标，alpha<128 为 -1（空） */
+function extractCells(img: ImageData, palette: PaletteColor[]): Int16Array {
+  const indexByKey = new Map<number, number>()
+  palette.forEach((c, i) => {
+    const key = (c.color[0] << 16) | (c.color[1] << 8) | c.color[2]
+    if (!indexByKey.has(key)) indexByKey.set(key, i)
+  })
+  const { data, width, height } = img
+  const cells = new Int16Array(width * height)
+  for (let p = 0; p < width * height; p++) {
+    const i = p * 4
+    if (data[i + 3] < 128) {
+      cells[p] = -1
+      continue
+    }
+    const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2]
+    const idx = indexByKey.get(key)
+    // 量化/remap/cleanup 后的颜色必在 palette 内；查不到时兜底取最近色，
+    // 保证 cells 永远是合法下标，不把 -1 误当空豆丢掉。
+    cells[p] = idx ?? palette.indexOf(
+      palette.reduce((best, c) =>
+        colorDist(c.color, data[i], data[i + 1], data[i + 2]) <
+        colorDist(best.color, data[i], data[i + 1], data[i + 2]) ? c : best),
+    )
+  }
+  return cells
+}
+
+export interface RenderCellsOptions {
+  cell: number // 每格像素
+  grid: boolean // 网格线
+  boardGrid: boolean // 拼豆底板 29×29 网格（仅 beadPalette 时画）
+  symbols: boolean // 每格叠加色号标注
+  beadPalette: boolean // 是否拼豆调色板（决定底板线）
+}
+
+/**
+ * cells → 画布：放大 + 网格 + 底板 + 色号标注。
+ * 预览、图片下载、完整图纸、PDF 全部走这里，所见与所导出必然一致。
+ */
+export function renderCells(
+  cells: Int16Array,
+  gridW: number,
+  gridH: number,
+  palette: PaletteColor[],
+  opts: RenderCellsOptions,
+): HTMLCanvasElement {
+  const { cell } = opts
+  const small = document.createElement('canvas')
+  small.width = gridW
+  small.height = gridH
+  const sctx = small.getContext('2d')!
+  const img = sctx.createImageData(gridW, gridH)
+  for (let p = 0; p < gridW * gridH; p++) {
+    const idx = cells[p]
+    if (!(idx >= 0 && idx < palette.length)) continue // 空格/越界保持透明
+    const c = palette[idx].color
+    const i = p * 4
+    img.data[i] = c[0]
+    img.data[i + 1] = c[1]
+    img.data[i + 2] = c[2]
+    img.data[i + 3] = 255
+  }
+  sctx.putImageData(img, 0, 0)
+
   const out = document.createElement('canvas')
-  out.width = pw * cell
-  out.height = ph * cell
+  out.width = gridW * cell
+  out.height = gridH * cell
   const octx = out.getContext('2d')!
   octx.imageSmoothingEnabled = false
   octx.drawImage(small, 0, 0, out.width, out.height)
 
-  // 4. 网格线
+  // 网格线
   if (opts.grid && cell >= 6) {
     octx.strokeStyle = 'rgba(0,0,0,0.18)'
     octx.lineWidth = 1
     octx.beginPath()
-    for (let x = 0; x <= pw; x++) {
+    for (let x = 0; x <= gridW; x++) {
       octx.moveTo(x * cell + 0.5, 0)
       octx.lineTo(x * cell + 0.5, out.height)
     }
-    for (let y = 0; y <= ph; y++) {
+    for (let y = 0; y <= gridH; y++) {
       octx.moveTo(0, y * cell + 0.5)
       octx.lineTo(out.width, y * cell + 0.5)
     }
     octx.stroke()
   }
 
-  // 5. 拼豆底板网格 (29×29)
-  if (opts.boardGrid && (opts.palette === 'perler' || opts.palette === 'mard')) {
+  // 拼豆底板网格 (29×29)
+  if (opts.boardGrid && opts.beadPalette) {
     const boardSize = 29 * cell
     // 底板边界
     octx.strokeStyle = 'rgba(255,140,0,0.5)'
@@ -439,40 +524,97 @@ export function pixelate(source: HTMLImageElement | HTMLCanvasElement, opts: Pix
     }
   }
 
-  // 5.5 色号标注：拼豆调色板显示真色号（如 P18），其他调色板显示序号
+  // 色号标注：拼豆调色板显示真色号（如 P18），其他调色板显示序号
   if (opts.symbols) {
-    const paletteColors = opts.palette === 'auto' ? [] : PALETTES[opts.palette].colors
-    const labelByKey = new Map<string, string>()
-    palette.forEach((c, i) => {
-      const code = paletteColors[i]?.code
-      labelByKey.set(`${c[0]},${c[1]},${c[2]}`, code ?? String(i + 1))
-    })
-    const sdata = sctx.getImageData(0, 0, pw, ph)
     octx.textAlign = 'center'
     octx.textBaseline = 'middle'
-    for (let py = 0; py < ph; py++) {
-      for (let px = 0; px < pw; px++) {
-        const pi = (py * pw + px) * 4
-        const d = sdata.data
-        if (d[pi + 3] < 128) continue
-        const label = labelByKey.get(`${d[pi]},${d[pi + 1]},${d[pi + 2]}`)
-        if (label === undefined) continue
+    for (let py = 0; py < gridH; py++) {
+      for (let px = 0; px < gridW; px++) {
+        const idx = cells[py * gridW + px]
+        if (!(idx >= 0 && idx < palette.length)) continue
+        const c = palette[idx].color
+        const label = palette[idx].code ?? String(idx + 1)
         // 字号按标签长度自适应，保证塞进格子
         const fontSize = Math.min(cell * 0.55, (cell * 0.92) / (label.length * 0.62))
         octx.font = `bold ${Math.max(6, fontSize)}px monospace`
-        const cx = px * cell + cell / 2
-        const cy = py * cell + cell / 2
-        const lum = d[pi] * 0.299 + d[pi + 1] * 0.587 + d[pi + 2] * 0.114
+        const lum = c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114
         octx.fillStyle = lum > 128 ? 'rgba(0,0,0,0.75)' : 'rgba(255,255,255,0.85)'
-        octx.fillText(label, cx, cy)
+        octx.fillText(label, px * cell + cell / 2, py * cell + cell / 2)
       }
     }
   }
 
-  // 6. 统计颜色数量
-  const colorCounts = countColors(img.data)
+  return out
+}
 
-  return { canvas: out, colorCounts, gridW: pw, gridH: ph, cell }
+/** 统计 cells 里每种颜色的颗数（空位不计），按颗数降序；同 RGB 的下标合并 */
+export function countCells(cells: Int16Array, palette: PaletteColor[]): BeadCount[] {
+  const map = new Map<string, { color: RGB; count: number }>()
+  let total = 0
+  for (let p = 0; p < cells.length; p++) {
+    const idx = cells[p]
+    if (!(idx >= 0 && idx < palette.length)) continue
+    const c = palette[idx].color
+    const key = `${c[0]},${c[1]},${c[2]}`
+    const e = map.get(key)
+    if (e) e.count++
+    else map.set(key, { color: c, count: 1 })
+    total++
+  }
+  if (total === 0) return []
+  return [...map.values()]
+    .map(({ color, count }) => ({
+      color,
+      count,
+      percentage: Math.round((count / total) * 1000) / 10,
+    }))
+    .sort((a, b) => b.count - a.count)
+}
+
+/** 水平镜像 cells，返回新数组（不改原数组）：渲染期变换，编辑坐标不受影响 */
+export function flipCells(cells: Int16Array, gridW: number, gridH: number): Int16Array {
+  const out = new Int16Array(cells.length)
+  for (let y = 0; y < gridH; y++) {
+    for (let x = 0; x < gridW; x++) {
+      out[y * gridW + (gridW - 1 - x)] = cells[y * gridW + x]
+    }
+  }
+  return out
+}
+
+/**
+ * 填充：把 (x,y) 所在同色连通区域（含空区域）改成 value。
+ * 返回新数组；目标格已是 value 或坐标越界时返回 null（表示无变化，
+ * 调用方据此不记撤销历史）。不改原数组。
+ */
+export function floodFillCells(
+  cells: Int16Array,
+  gridW: number,
+  gridH: number,
+  x: number,
+  y: number,
+  value: number,
+): Int16Array | null {
+  if (x < 0 || x >= gridW || y < 0 || y >= gridH) return null
+  const target = cells[y * gridW + x]
+  if (target === value) return null
+  const out = new Int16Array(cells)
+  const stack = [y * gridW + x]
+  out[y * gridW + x] = value
+  while (stack.length) {
+    const p = stack.pop()!
+    const px = p % gridW
+    const py = (p / gridW) | 0
+    const neighbors: [number, number][] = [[px + 1, py], [px - 1, py], [px, py + 1], [px, py - 1]]
+    for (const [nx, ny] of neighbors) {
+      if (nx < 0 || nx >= gridW || ny < 0 || ny >= gridH) continue
+      const np = ny * gridW + nx
+      if (out[np] !== target) continue
+      out[np] = value
+      stack.push(np)
+    }
+  }
+  return out
 }
 
 /** 水平镜像翻转（原地）：熨烫前镜像，胶带法单面熔化后光面朝外、图案方向正确 */
