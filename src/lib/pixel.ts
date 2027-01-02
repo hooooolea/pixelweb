@@ -432,9 +432,10 @@ function extractCells(img: ImageData, palette: PaletteColor[]): Int16Array {
 export interface RenderCellsOptions {
   cell: number // 每格像素
   grid: boolean // 网格线
-  boardGrid: boolean // 拼豆底板 29×29 网格（仅 beadPalette 时画）
+  boardGrid: boolean // 拼豆底板网格（仅 beadPalette 时画）
   symbols: boolean // 每格叠加色号标注
   beadPalette: boolean // 是否拼豆调色板（决定底板线）
+  boardSize?: number // 一块底板的格数：5mm 豆 29，2.6mm mini 豆 52
 }
 
 /**
@@ -489,9 +490,9 @@ export function renderCells(
     octx.stroke()
   }
 
-  // 拼豆底板网格 (29×29)
+  // 拼豆底板网格（5mm 豆 29×29，2.6mm mini 豆 52×52）
   if (opts.boardGrid && opts.beadPalette) {
-    const boardSize = 29 * cell
+    const boardSize = (opts.boardSize ?? 29) * cell
     // 底板边界
     octx.strokeStyle = 'rgba(255,140,0,0.5)'
     octx.lineWidth = 2
@@ -919,11 +920,15 @@ export function removeBackground(
   ctx.drawImage(source, 0, 0, w, h)
   const img = ctx.getImageData(0, 0, w, h)
   const d = img.data
-  // 背景参考色 = 四角平均
-  const corners = [0, (w - 1) * 4, (h - 1) * w * 4, ((h - 1) * w + w - 1) * 4]
-  const bg = [0, 1, 2].map(
-    (k) => corners.reduce((s, i) => s + d[i + k], 0) / corners.length,
-  )
+  // 背景参考色 = 四边像素的逐通道中位数。旧版用四角平均，主体贴角时
+  // 参考色被主体污染、整片误删；中位数对贴边主体稳健，纯色背景下与平均等价。
+  const border: number[] = []
+  for (let x = 0; x < w; x++) { border.push(x, (h - 1) * w + x) }
+  for (let y = 0; y < h; y++) { border.push(y * w, y * w + w - 1) }
+  const bg = [0, 1, 2].map((k) => {
+    const vals = border.map((p) => d[p * 4 + k]).sort((a, b) => a - b)
+    return vals[vals.length >> 1]
+  })
   const seen = new Uint8Array(w * h)
   const stack: number[] = []
   const push = (x: number, y: number) => {
@@ -954,6 +959,60 @@ export function removeBackground(
     push(x - 1, y)
     push(x, y + 1)
     push(x, y - 1)
+  }
+  ctx.putImageData(img, 0, 0)
+  return c
+}
+
+export interface ImageAdjustments {
+  brightness: number // -100..100，0 = 不变
+  contrast: number // -100..100，0 = 不变
+  saturation: number // -100..100，0 = 不变，-100 = 灰度
+}
+
+export const NO_ADJUST: ImageAdjustments = { brightness: 0, contrast: 0, saturation: 0 }
+
+/**
+ * 源图调色：亮度/对比度/饱和度，作用于像素化之前。
+ * 竞品（拼豆Pro、爱老婆拼豆坊等）都是生成前实时滑杆：照片偏暗/偏灰时
+ * 先把源图拉回正常范围，量化匹配到的色号才准。全 0 时原样返回不复制。
+ * 透明像素不动，去背景后的 alpha 不受影响。
+ */
+export function adjustImage(
+  source: HTMLImageElement | HTMLCanvasElement,
+  adj: ImageAdjustments,
+): HTMLImageElement | HTMLCanvasElement {
+  if (adj.brightness === 0 && adj.contrast === 0 && adj.saturation === 0) return source
+  const sw = source instanceof HTMLImageElement ? source.naturalWidth : source.width
+  const sh = source instanceof HTMLImageElement ? source.naturalHeight : source.height
+  // 与 dominantDownsample 同上限：再大的源图像素化时也会被压到 1600，
+  // 调色没必要在原图全尺寸上逐像素跑，拖滑杆才跟手。
+  const cap = 1600
+  const scale = Math.min(1, cap / Math.max(sw, sh))
+  const w = Math.max(1, Math.round(sw * scale))
+  const h = Math.max(1, Math.round(sh * scale))
+  const c = document.createElement('canvas')
+  c.width = w
+  c.height = h
+  const ctx = c.getContext('2d', { willReadFrequently: true })!
+  ctx.drawImage(source, 0, 0, w, h)
+  const img = ctx.getImageData(0, 0, w, h)
+  const d = img.data
+  const bAdd = adj.brightness * 1.28 // ±100 → ±128 灰阶
+  const cMul = 1 + adj.contrast / 100 // -100 → 0（全灰），+100 → 2 倍
+  const sMul = 1 + adj.saturation / 100 // -100 → 0（灰度），+100 → 2 倍
+  for (let i = 0; i < d.length; i += 4) {
+    if (d[i + 3] < 128) continue
+    let r = d[i], g = d[i + 1], b = d[i + 2]
+    if (sMul !== 1) {
+      const gray = r * 0.299 + g * 0.587 + b * 0.114
+      r = gray + (r - gray) * sMul
+      g = gray + (g - gray) * sMul
+      b = gray + (b - gray) * sMul
+    }
+    d[i] = (r - 128) * cMul + 128 + bAdd
+    d[i + 1] = (g - 128) * cMul + 128 + bAdd
+    d[i + 2] = (b - 128) * cMul + 128 + bAdd
   }
   ctx.putImageData(img, 0, 0)
   return c

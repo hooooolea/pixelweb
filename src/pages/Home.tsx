@@ -11,6 +11,9 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
   Download,
   Eraser,
   Eye,
@@ -24,6 +27,8 @@ import {
   Palette,
   Pencil,
   Pipette,
+  Play,
+  Replace,
   Redo2,
   RefreshCw,
   ImageIcon,
@@ -33,9 +38,11 @@ import {
   Undo2,
   Upload,
   Waves,
+  X,
 } from 'lucide-react'
 import { canvasesToPdf } from '@/lib/pdf'
 import {
+  adjustImage,
   countCells,
   createSampleImage,
   cropToRatio,
@@ -46,7 +53,9 @@ import {
   pixelate,
   removeBackground,
   renderCells,
+  NO_ADJUST,
   PALETTES,
+  type ImageAdjustments,
   type PaletteId,
   type PixelOptions,
 } from '@/lib/pixel'
@@ -149,6 +158,32 @@ export default function Home() {
   })
   const [cropRatio, setCropRatio] = useState('0')
   const [removeBg, setRemoveBg] = useState(false)
+  const [bgTolerance, setBgTolerance] = useState(32)
+  // 源图调色（生成参数，改动清手动编辑，与改格数一致）
+  const [adjust, setAdjust] = useState<ImageAdjustments>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('doutugongfang-adjust') ?? 'null')
+      if (saved && typeof saved === 'object') {
+        const clamp = (v: unknown) =>
+          typeof v === 'number' && Number.isFinite(v) ? Math.min(100, Math.max(-100, Math.round(v))) : 0
+        return { brightness: clamp(saved.brightness), contrast: clamp(saved.contrast), saturation: clamp(saved.saturation) }
+      }
+    } catch { /* 忽略损坏的本地设置 */ }
+    return NO_ADJUST
+  })
+  // 豆子规格：MARD 2.6mm mini 与 5mm 共用同一套色号，差别只在底板格数
+  // （52×52 vs 29×29）和成品尺寸，所以规格是视图/换算参数，不清编辑。
+  const [beadMm, setBeadMm] = useState<'5' | '2.6'>(() =>
+    localStorage.getItem('doutugongfang-beadmm') === '2.6' ? '2.6' : '5')
+  const boardCells = beadMm === '5' ? 29 : 52
+  const [blank, setBlank] = useState<HTMLCanvasElement | null>(null)
+  // 视图层：高亮单色 / 拼豆进行模式。都不改 cells、不进导出。
+  const [highlightIdx, setHighlightIdx] = useState<number | null>(null)
+  const [building, setBuilding] = useState(false)
+  const [buildColorIdx, setBuildColorIdx] = useState<number | null>(null)
+  const [buildState, setBuildState] = useState<{ fp: string; done: Uint8Array } | null>(null)
+  const buildStrokeRef = useRef<{ value: number; last: { x: number; y: number } } | null>(null)
+  const [replaceArmed, setReplaceArmed] = useState(false)
   const [cropRect, setCropRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
   const [cropping, setCropping] = useState(false)
   const dragStartRef = useRef<{ x: number; y: number } | null>(null)
@@ -181,6 +216,10 @@ export default function Home() {
     localStorage.setItem('doutugongfang-grid', String(gridWidth))
     localStorage.setItem('doutugongfang-opts', JSON.stringify(opts))
   }, [gridWidth, opts])
+  useEffect(() => {
+    localStorage.setItem('doutugongfang-adjust', JSON.stringify(adjust))
+    localStorage.setItem('doutugongfang-beadmm', beadMm)
+  }, [adjust, beadMm])
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -257,7 +296,9 @@ export default function Home() {
     () => renderTextToCanvas(textInput, textSize, COLOR_SCHEMES[textColors]),
     [renderTextToCanvas, textInput, textSize, textColors],
   )
-  const rawImage = uploaded?.img ?? sampleImage
+  const rawImage = blank ?? uploaded?.img ?? sampleImage
+  // 调色滑杆拖动时逐像素重算，预览走 deferred 值只算最新一帧
+  const deferredAdjust = useDeferredValue(adjust)
   const processedImage = useMemo(() => {
     let img: HTMLImageElement | HTMLCanvasElement = rawImage
     if (cropRect && cropRect.w > 0.02 && cropRect.h > 0.02) {
@@ -272,13 +313,14 @@ export default function Home() {
       const ratio = Number(cropRatio)
       if (ratio > 0) img = cropToRatio(img, ratio)
     }
-    if (removeBg) img = removeBackground(img)
+    if (removeBg && !blank) img = removeBackground(img, bgTolerance)
+    if (!blank) img = adjustImage(img, deferredAdjust)
     return img
-  }, [rawImage, cropRatio, removeBg, cropRect])
+  }, [rawImage, cropRatio, removeBg, cropRect, bgTolerance, deferredAdjust, blank])
   const source = mode === 'text' ? textCanvas : processedImage
   const isBeadPalette = opts.palette === 'mard' || opts.palette === 'perler'
-  const isSample = !uploaded
-  const fileName = mode === 'text' ? '文字拼豆' : (uploaded?.name ?? '示例图片')
+  const isSample = !uploaded && !blank
+  const fileName = mode === 'text' ? '文字拼豆' : blank ? '空白图纸' : (uploaded?.name ?? '示例图片')
 
   const pixelOpts = useMemo(() => {
     if (mode === 'text') {
@@ -315,8 +357,9 @@ export default function Home() {
         boardGrid: opts.boardGrid,
         symbols: opts.symbols,
         beadPalette: isBeadPalette,
+        boardSize: boardCells,
       }),
-    [displayCells, result, previewCell, opts.grid, opts.boardGrid, opts.symbols, isBeadPalette],
+    [displayCells, result, previewCell, opts.grid, opts.boardGrid, opts.symbols, isBeadPalette, boardCells],
   )
   // 默认当前色 = 图纸里出现最多的颜色
   const defaultColorIdx = useMemo(() => {
@@ -329,6 +372,76 @@ export default function Home() {
   }, [result.cells])
   const currentIdx =
     currentColorIdx !== null && currentColorIdx < result.palette.length ? currentColorIdx : defaultColorIdx
+
+  // 拼豆进行模式数据：doneMask 与 effectiveCells 同坐标（未镜像），
+  // 按图纸指纹存 localStorage，换图/改参数后旧进度不串到新图纸，
+  // 改回原参数还能恢复。指纹 = 格子内容双哈希 + 尺寸 + 调色板。
+  const patternFp = useMemo(() => {
+    let h1 = 0x811c9dc5
+    let h2 = 0x01000193
+    for (let i = 0; i < effectiveCells.length; i++) {
+      const v = effectiveCells[i] + 1
+      h1 = Math.imul(h1 ^ v, 0x01000193)
+      h2 = Math.imul(h2 + v, 0x85ebca6b) ^ (h2 >>> 13)
+    }
+    return `${result.gridW}x${result.gridH}-${opts.palette}-${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}`
+  }, [effectiveCells, result.gridW, result.gridH, opts.palette])
+  // 恢复已保存进度：按指纹派生读取（指纹匹配才恢复），不走 effect setState
+  const storedBuild = useMemo(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('doutugongfang-build') ?? 'null')
+      if (saved && saved.fp === patternFp && typeof saved.done === 'string') {
+        const bin = atob(saved.done)
+        const done = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i++) done[i] = bin.charCodeAt(i)
+        return { done, color: typeof saved.color === 'number' ? saved.color : null }
+      }
+    } catch { /* 忽略损坏的进度 */ }
+    return null
+  }, [patternFp])
+  const doneMask = useMemo(
+    () => (buildState && buildState.fp === patternFp && buildState.done.length === effectiveCells.length
+      ? buildState.done
+      : storedBuild && storedBuild.done.length === effectiveCells.length
+        ? storedBuild.done
+        : new Uint8Array(effectiveCells.length)),
+    [buildState, storedBuild, patternFp, effectiveCells.length],
+  )
+  const saveBuild = useCallback((done: Uint8Array, color: number | null) => {
+    setBuildState({ fp: patternFp, done })
+    try {
+      let bin = ''
+      for (let i = 0; i < done.length; i += 8192)
+        bin += String.fromCharCode(...done.subarray(i, i + 8192))
+      localStorage.setItem('doutugongfang-build', JSON.stringify({ fp: patternFp, done: btoa(bin), color }))
+    } catch { /* 存储满/不可用时进度只留在内存 */ }
+  }, [patternFp])
+  // 进行队列：图纸里出现的颜色按颗数降序（竞品豆老板/Kivnaro 都是逐色队列）
+  const buildQueue = useMemo(() => {
+    const freq = new Map<number, number>()
+    for (const v of effectiveCells) if (v >= 0) freq.set(v, (freq.get(v) ?? 0) + 1)
+    return [...freq.entries()].map(([idx, count]) => ({ idx, count })).sort((a, b) => b.count - a.count)
+  }, [effectiveCells])
+  const buildStats = useMemo(() => {
+    let total = 0
+    let done = 0
+    const doneByColor = new Map<number, number>()
+    for (let i = 0; i < effectiveCells.length; i++) {
+      if (effectiveCells[i] < 0) continue
+      total++
+      if (doneMask[i]) {
+        done++
+        doneByColor.set(effectiveCells[i], (doneByColor.get(effectiveCells[i]) ?? 0) + 1)
+      }
+    }
+    return { total, done, doneByColor }
+  }, [effectiveCells, doneMask])
+  const buildIdx =
+    buildColorIdx !== null && buildQueue.some((q) => q.idx === buildColorIdx)
+      ? buildColorIdx
+      : storedBuild?.color !== null && storedBuild?.color !== undefined && buildQueue.some((q) => q.idx === storedBuild.color)
+        ? storedBuild.color
+        : (buildQueue.find((q) => (buildStats.doneByColor.get(q.idx) ?? 0) < q.count)?.idx ?? buildQueue[0]?.idx ?? null)
 
   // 重新生成清编辑：生成参数或 source 变化时清空编辑/历史并退出编辑模式。
   // genKey 只含生成参数（格数/调色板/颜色数/抖动/清理），镜像/网格/色号/
@@ -357,6 +470,11 @@ export default function Home() {
         setCurrentColorIdx(null)
         setHoverCell(null)
       }
+      // 图纸变了，高亮色号/进行队列指向旧图纸，一并失效（进度按指纹另存，不丢）
+      if (highlightIdx !== null) setHighlightIdx(null)
+      if (building) setBuilding(false)
+      if (buildColorIdx !== null) setBuildColorIdx(null)
+      if (replaceArmed) setReplaceArmed(false)
     }
   }
 
@@ -416,6 +534,21 @@ export default function Home() {
       window.removeEventListener('touchend', finishStroke)
     }
   }, [editing, finishStroke])
+  const toggleBuilding = () => {
+    if (building) {
+      setBuilding(false)
+      setHoverCell(null)
+      return
+    }
+    finishStroke()
+    setEditing(false)
+    setCropping(false)
+    setShowOriginal(false)
+    setHighlightIdx(null)
+    if (mode === 'text') setTextShowPixel(true)
+    if (buildColorIdx === null && buildIdx !== null) setBuildColorIdx(buildIdx)
+    setBuilding(true)
+  }
   const toggleEditing = () => {
     if (editing) {
       finishStroke()
@@ -424,6 +557,7 @@ export default function Home() {
       return
     }
     // 进入编辑关裁剪手势（保留已应用的裁剪框，不动 source，免得误清编辑）
+    setBuilding(false)
     setCropping(false)
     setShowOriginal(false)
     if (mode === 'text') setTextShowPixel(true) // 文字模式自动切到图纸预览
@@ -439,7 +573,8 @@ export default function Home() {
   useEffect(() => {
     if (!canvasRef.current) return
     const view = canvasRef.current
-    const outCanvas = editing
+    const showingPattern = editing || building || (mode === 'text' ? textShowPixel : !cropping && !showOriginal)
+    const outCanvas = editing || building
       ? previewCanvas
       : mode === 'text'
         ? (textShowPixel ? previewCanvas : source)
@@ -458,7 +593,43 @@ export default function Home() {
     const ctx = view.getContext('2d')!
     ctx.imageSmoothingEnabled = false
     ctx.drawImage(outCanvas, 0, 0, view.width, view.height)
-    if (editing && hoverCell) {
+    // 视图层叠加（高亮/进行模式）：只画在预览上，导出走 previewCanvas 原图不受影响。
+    // 竞品做法：目标色保持原样，其他色淡到约三成。
+    const focusIdx = building ? buildIdx : highlightIdx
+    if (showingPattern && focusIdx !== null && focusIdx !== undefined) {
+      const cw = view.width / result.gridW
+      const ch = view.height / result.gridH
+      ctx.fillStyle = dark ? 'rgba(13,13,20,0.72)' : 'rgba(250,248,245,0.72)'
+      for (let y = 0; y < result.gridH; y++) {
+        for (let x = 0; x < result.gridW; x++) {
+          const v = displayCells[y * result.gridW + x]
+          if (v >= 0 && v !== focusIdx) ctx.fillRect(x * cw, y * ch, cw + 0.5, ch + 0.5)
+        }
+      }
+    }
+    if (showingPattern && building) {
+      const cw = view.width / result.gridW
+      const ch = view.height / result.gridH
+      for (let y = 0; y < result.gridH; y++) {
+        for (let x = 0; x < result.gridW; x++) {
+          const sx = opts.mirror ? result.gridW - 1 - x : x
+          if (!doneMask[y * result.gridW + sx]) continue
+          ctx.fillStyle = 'rgba(22,163,74,0.45)'
+          ctx.fillRect(x * cw, y * ch, cw + 0.5, ch + 0.5)
+          if (cw >= 9 && ch >= 9) {
+            ctx.strokeStyle = 'rgba(255,255,255,0.95)'
+            ctx.lineWidth = Math.max(1.5, cw * 0.14)
+            ctx.lineCap = 'round'
+            ctx.beginPath()
+            ctx.moveTo(x * cw + cw * 0.24, y * ch + ch * 0.52)
+            ctx.lineTo(x * cw + cw * 0.43, y * ch + ch * 0.72)
+            ctx.lineTo(x * cw + cw * 0.78, y * ch + ch * 0.28)
+            ctx.stroke()
+          }
+        }
+      }
+    }
+    if ((editing || building) && hoverCell) {
       const cw = view.width / result.gridW
       const ch = view.height / result.gridH
       ctx.lineWidth = 2
@@ -468,7 +639,7 @@ export default function Home() {
       ctx.strokeStyle = 'rgba(255,255,255,0.9)'
       ctx.strokeRect(hoverCell.x * cw + 2.5, hoverCell.y * ch + 2.5, Math.max(1, cw - 5), Math.max(1, ch - 5))
     }
-  }, [source, previewCanvas, showOriginal, mode, textShowPixel, cropping, rawImage, editing, hoverCell, result.gridW, result.gridH, dark])
+  }, [source, previewCanvas, showOriginal, mode, textShowPixel, cropping, rawImage, editing, building, hoverCell, result.gridW, result.gridH, dark, highlightIdx, buildIdx, displayCells, doneMask, opts.mirror])
 
   // 画布手势：编辑时涂格子；裁剪模式下框选；其余情况按住看原图。三者互斥。
   const cellFromEvent = (el: HTMLCanvasElement, clientX: number, clientY: number, clamp = false) => {
@@ -551,7 +722,48 @@ export default function Home() {
     st.last = pt
     applyStrokePoints(points)
   }
+  // 进行模式标记：点一格切换已拼，拖动按首格的目标状态连标一片
+  const buildMarkPoints = (points: { x: number; y: number }[], value: number) => {
+    const next = new Uint8Array(doneMask)
+    let changed = false
+    for (const pt of points) {
+      const sp = toStorage(pt)
+      const i = sp.y * result.gridW + sp.x
+      if (effectiveCells[i] < 0) continue // 空格不标
+      if (next[i] !== value) { next[i] = value; changed = true }
+    }
+    if (changed) saveBuild(next, buildIdx)
+  }
+  const buildPress = (el: HTMLCanvasElement, clientX: number, clientY: number) => {
+    const pt = cellFromEvent(el, clientX, clientY)
+    if (!pt) return
+    setHoverCell(pt)
+    const sp = toStorage(pt)
+    const i = sp.y * result.gridW + sp.x
+    if (effectiveCells[i] < 0) return
+    const value = doneMask[i] ? 0 : 1
+    buildStrokeRef.current = { value, last: pt }
+    buildMarkPoints([pt], value)
+  }
+  const buildDrag = (el: HTMLCanvasElement, clientX: number, clientY: number) => {
+    const pt = cellFromEvent(el, clientX, clientY, true)
+    if (!pt) return
+    setHoverCell(pt)
+    const st = buildStrokeRef.current
+    if (!st) return
+    const steps = Math.max(Math.abs(pt.x - st.last.x), Math.abs(pt.y - st.last.y))
+    const points: { x: number; y: number }[] = []
+    for (let i = 1; i <= steps; i++) {
+      points.push({
+        x: Math.round(st.last.x + ((pt.x - st.last.x) * i) / steps),
+        y: Math.round(st.last.y + ((pt.y - st.last.y) * i) / steps),
+      })
+    }
+    st.last = pt
+    buildMarkPoints(points, st.value)
+  }
   const canvasPress = (el: HTMLCanvasElement, clientX: number, clientY: number) => {
+    if (building) { buildPress(el, clientX, clientY); return }
     if (editing) { editPress(el, clientX, clientY); return }
     if (mode !== 'image') return
     if (cropping) {
@@ -560,6 +772,11 @@ export default function Home() {
     } else setShowOriginal(true)
   }
   const canvasDrag = (el: HTMLCanvasElement, clientX: number, clientY: number) => {
+    if (building) {
+      if (buildStrokeRef.current) buildDrag(el, clientX, clientY)
+      else setHoverCell(cellFromEvent(el, clientX, clientY))
+      return
+    }
     if (editing) {
       if (strokeRef.current) editDrag(el, clientX, clientY)
       else setHoverCell(cellFromEvent(el, clientX, clientY))
@@ -578,6 +795,7 @@ export default function Home() {
     })
   }
   const canvasRelease = () => {
+    if (building) { buildStrokeRef.current = null; return }
     if (editing) { finishStroke(); return }
     dragStartRef.current = null
     if (mode === 'image') setShowOriginal(false)
@@ -593,6 +811,7 @@ export default function Home() {
         alert('这张图片读不出来，换一张试试（支持 JPG / PNG / WebP / GIF）')
         return
       }
+      setBlank(null)
       setUploaded({ img, name: file.name.replace(/\.[^.]+$/, '') })
       setOpts((o) => (o.palette === 'auto' ? { ...o, colorCount: estimateColorCount(img) } : o))
       URL.revokeObjectURL(url)
@@ -603,6 +822,17 @@ export default function Home() {
     }
     img.src = url
   }, [])
+
+  // 空白图纸：竞品都有的从零绘制入口。透明画布进同一条生成管线，
+  // 格数/调色板照常选，点「手动编辑」逐格画，导出与照片图纸一致。
+  const createBlank = () => {
+    const c = document.createElement('canvas')
+    c.width = 580
+    c.height = 580
+    setMode('image')
+    setBlank(c)
+    setEditNotice('空白图纸已创建，点「手动编辑」开始画')
+  }
 
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
@@ -635,7 +865,7 @@ export default function Home() {
   // 导出完整图纸：带色号的网格图 + 图例 + 每色豆量清单，一张 PNG 照着摆、照着买
   const downloadChart = useCallback(() => {
     const chartCanvas = renderCells(displayCells, result.gridW, result.gridH, result.palette, {
-      cell: Math.max(24, result.cell), grid: true, boardGrid: opts.boardGrid, symbols: true, beadPalette: isBeadPalette,
+      cell: Math.max(24, result.cell), grid: true, boardGrid: opts.boardGrid, symbols: true, beadPalette: isBeadPalette, boardSize: boardCells,
     })
     const byKey = new Map(result.palette.map((c) => [`${c.color[0]},${c.color[1]},${c.color[2]}`, c]))
     const items = colorCounts.map((bc) => ({
@@ -657,7 +887,7 @@ export default function Home() {
     ctx.font = 'bold 20px "PingFang SC", "Microsoft YaHei", sans-serif'
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
-    ctx.fillText(`${fileName} · 共 ${total} 颗 · ${items.length} 色`, 16, chartCanvas.height + 28)
+    ctx.fillText(`${fileName} · 共 ${total} 颗 · ${items.length} 色 · ${beadMm}mm 豆成品约 ${(result.gridW * Number(beadMm) / 10).toFixed(1)}×${(result.gridH * Number(beadMm) / 10).toFixed(1)}cm`, 16, chartCanvas.height + 28)
     const colW = (out.width - 32) / cols
     items.forEach((item, idx) => {
       const x = 16 + (idx % cols) * colW
@@ -674,7 +904,7 @@ export default function Home() {
     a.href = out.toDataURL('image/png')
     a.download = `${fileName}-拼豆图纸.png`
     a.click()
-  }, [displayCells, result, colorCounts, opts.boardGrid, isBeadPalette, fileName])
+  }, [displayCells, result, colorCounts, opts.boardGrid, isBeadPalette, fileName, boardCells, beadMm])
 
 
   // A4 分页 PDF：第一页总览+采购清单，后面每页最多 40×40 格带色号，打印照着摆
@@ -683,7 +913,7 @@ export default function Home() {
     const gridW = result.gridW
     const gridH = result.gridH
     const chartCanvas = renderCells(displayCells, result.gridW, result.gridH, result.palette, {
-      cell: Math.max(24, result.cell), grid: true, boardGrid: opts.boardGrid, symbols: true, beadPalette: isBeadPalette,
+      cell: Math.max(24, result.cell), grid: true, boardGrid: opts.boardGrid, symbols: true, beadPalette: isBeadPalette, boardSize: boardCells,
     })
     const byKey = new Map(result.palette.map((c) => [`${c.color[0]},${c.color[1]},${c.color[2]}`, c]))
     const items = colorCounts.map((bc) => ({
@@ -713,7 +943,7 @@ export default function Home() {
     }
     // 总览页
     {
-      const { c, ctx } = newPage(`${fileName} · ${gridW}×${gridH} 格 · 共 ${total} 颗`)
+      const { c, ctx } = newPage(`${fileName} · ${gridW}×${gridH} 格 · 共 ${total} 颗 · ${beadMm}mm 豆成品约 ${(gridW * Number(beadMm) / 10).toFixed(1)}×${(gridH * Number(beadMm) / 10).toFixed(1)}cm`)
       const scale = Math.min((PW - 120) / chartCanvas.width, 900 / chartCanvas.height)
       ctx.imageSmoothingEnabled = false
       ctx.drawImage(chartCanvas, 60, 110, chartCanvas.width * scale, chartCanvas.height * scale)
@@ -776,7 +1006,7 @@ export default function Home() {
     a.download = `${fileName}-拼豆图纸.pdf`
     a.click()
     setTimeout(() => URL.revokeObjectURL(a.href), 5000)
-  }, [displayCells, result, colorCounts, opts.boardGrid, isBeadPalette, fileName])
+  }, [displayCells, result, colorCounts, opts.boardGrid, isBeadPalette, fileName, boardCells, beadMm])
 
   // CSV 采购清单：色号/颜色名/颗数/占比，拿去对照库存或发给卖家配豆
   const downloadCsv = useCallback(() => {
@@ -940,6 +1170,14 @@ export default function Home() {
                   当前图片：{fileName}
                   {isSample && '（可替换）'}
                 </p>
+                <Button
+                  variant="ghost"
+                  className="mt-1 w-full rounded-lg text-xs text-[#8B857D] hover:bg-[#F5F0EB] hover:text-[#1A1A1A] dark:text-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                  onClick={createBlank}
+                >
+                  <Pencil className="mr-1.5 h-3.5 w-3.5" />
+                  新建空白图纸，从零画
+                </Button>
                 <div className="mt-3 space-y-2.5 border-t border-[#E5E0D8] pt-3 dark:border-zinc-800">
                   <div className="flex items-center justify-between">
                     <Label className="text-xs text-[#6B6560] dark:text-zinc-400">裁剪比例</Label>
@@ -958,13 +1196,66 @@ export default function Home() {
                   </div>
                   <div className="flex items-center justify-between">
                     <Label className="text-xs text-[#6B6560] dark:text-zinc-400">框选裁剪（在图上拖动）</Label>
-                    <Switch checked={cropping} onCheckedChange={(v) => { setCropping(v); if (v) setEditing(false); if (!v) setCropRect(null) }} />
+                    <Switch checked={cropping} onCheckedChange={(v) => { setCropping(v); if (v) { setEditing(false); setBuilding(false) } if (!v) setCropRect(null) }} />
                   </div>
                   <div className="flex items-center justify-between">
                     <Label className="text-xs text-[#6B6560] dark:text-zinc-400">去除纯色背景</Label>
                     <Switch checked={removeBg} onCheckedChange={setRemoveBg} />
                   </div>
+                  {removeBg && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <Label className="text-xs text-[#6B6560] dark:text-zinc-400">背景容差</Label>
+                        <span className="font-mono text-xs text-amber-600 dark:text-fuchsia-400">{bgTolerance}</span>
+                      </div>
+                      <Slider
+                        min={5}
+                        max={80}
+                        step={1}
+                        value={[bgTolerance]}
+                        onValueChange={([v]) => setBgTolerance(v)}
+                      />
+                      <p className="text-[11px] text-[#8B857D] dark:text-zinc-600">背景去不干净调大，主体被误删调小</p>
+                    </div>
+                  )}
                 </div>
+                {!blank && (
+                <div className="mt-3 space-y-2.5 border-t border-[#E5E0D8] pt-3 dark:border-zinc-800">
+                  <div className="flex items-center justify-between">
+                    <Label className="text-xs font-medium text-[#6B6560] dark:text-zinc-400">照片调色</Label>
+                    {(adjust.brightness !== 0 || adjust.contrast !== 0 || adjust.saturation !== 0) && (
+                      <button
+                        onClick={() => setAdjust(NO_ADJUST)}
+                        className="text-[11px] text-amber-700 hover:underline dark:text-fuchsia-300"
+                      >
+                        重置
+                      </button>
+                    )}
+                  </div>
+                  {([
+                    { key: 'brightness', label: '亮度' },
+                    { key: 'contrast', label: '对比度' },
+                    { key: 'saturation', label: '饱和度' },
+                  ] as const).map(({ key, label }) => (
+                    <div key={key} className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <Label className="text-xs text-[#6B6560] dark:text-zinc-400">{label}</Label>
+                        <span className="font-mono text-xs text-amber-600 dark:text-fuchsia-400">
+                          {adjust[key] > 0 ? `+${adjust[key]}` : adjust[key]}
+                        </span>
+                      </div>
+                      <Slider
+                        min={-100}
+                        max={100}
+                        step={1}
+                        value={[adjust[key]]}
+                        onValueChange={([v]) => setAdjust((a) => ({ ...a, [key]: v }))}
+                      />
+                    </div>
+                  ))}
+                  <p className="text-[11px] text-[#8B857D] dark:text-zinc-600">照片偏暗、偏灰时先调这里，色号匹配更准</p>
+                </div>
+                )}
               </>
             ) : (
               <>
@@ -1021,7 +1312,7 @@ export default function Home() {
                 </div>
                 <div className="mt-3 flex items-center justify-between">
                   <Label className="text-xs text-[#6B6560] dark:text-zinc-400">图纸预览</Label>
-                  <Switch checked={textShowPixel} onCheckedChange={(v) => { setTextShowPixel(v); if (!v) setEditing(false) }} />
+                  <Switch checked={textShowPixel} onCheckedChange={(v) => { setTextShowPixel(v); if (!v) { setEditing(false); setBuilding(false) } }} />
                 </div>
               </>
             )}
@@ -1033,12 +1324,39 @@ export default function Home() {
               图纸设置
             </div>
 
+            {isBeadPalette && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <Label className="text-xs text-[#6B6560] dark:text-zinc-400">豆子规格</Label>
+                <span className="text-[11px] text-[#8B857D] dark:text-zinc-600">色号通用，只差尺寸</span>
+              </div>
+              <div className="flex gap-1 rounded-xl bg-[#F5F0EB] p-1 dark:bg-zinc-800/80">
+                {([
+                  { id: '5', label: '5mm 大豆 · 29格板' },
+                  { id: '2.6', label: '2.6mm mini豆 · 52格板' },
+                ] as const).map(({ id, label }) => (
+                  <button
+                    key={id}
+                    onClick={() => setBeadMm(id)}
+                    className={`flex-1 rounded-lg py-1.5 text-xs font-medium transition-colors ${
+                      beadMm === id
+                        ? 'bg-amber-600 text-white dark:bg-fuchsia-600'
+                        : 'bg-[#F5F0EB] text-[#8B857D] dark:bg-zinc-800 dark:text-zinc-500'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            )}
+
             {mode !== 'text' && (isBeadPalette ? (
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <Label className="text-xs text-[#6B6560] dark:text-zinc-400">图纸大小</Label>
                 <span className="font-mono text-xs text-amber-600 dark:text-fuchsia-400">
-                  {gridWidth} 格 · {Math.ceil(gridWidth / 29)} 块板宽
+                  {gridWidth} 格 · {Math.ceil(gridWidth / boardCells)} 块板宽
                 </span>
               </div>
               <Slider
@@ -1049,12 +1367,20 @@ export default function Home() {
                 onValueChange={([v]) => setGridWidth(v)}
               />
               <div className="grid grid-cols-4 gap-1.5">
-                {[
-                  { n: 29, label: '钥匙扣', sub: '1板·约15cm' },
-                  { n: 58, label: '杯垫摆件', sub: '2板·约29cm' },
-                  { n: 87, label: '装饰画', sub: '3板·约44cm' },
-                  { n: 116, label: '大挂画', sub: '4板·约58cm' },
-                ].map(({ n, label, sub }) => (
+                {(beadMm === '5'
+                  ? [
+                      { n: 29, label: '钥匙扣', sub: '1板·约15cm' },
+                      { n: 58, label: '杯垫摆件', sub: '2板·约29cm' },
+                      { n: 87, label: '装饰画', sub: '3板·约44cm' },
+                      { n: 116, label: '大挂画', sub: '4板·约58cm' },
+                    ]
+                  : [
+                      { n: 26, label: '小挂件', sub: '半板·约7cm' },
+                      { n: 52, label: '杯垫摆件', sub: '1板·约14cm' },
+                      { n: 78, label: '装饰画', sub: '1.5板·约20cm' },
+                      { n: 104, label: '大挂画', sub: '2板·约27cm' },
+                    ]
+                ).map(({ n, label, sub }) => (
                   <button
                     key={n}
                     onClick={() => setGridWidth(n)}
@@ -1070,8 +1396,8 @@ export default function Home() {
                 ))}
               </div>
               <p className="text-[11px] text-[#8B857D] dark:text-zinc-600">
-                29 格 = 一块标准底板，5mm 豆成品边长约 {(gridWidth * 0.5).toFixed(0)}cm
-                {gridWidth >= 87 ? '，照片和人像建议这个大小起' : gridWidth <= 29 ? '，适合简单图案和新手' : '，卡通和梗图这个大小刚好'}
+                {boardCells} 格 = 一块{beadMm}mm 豆底板，成品约 {(result.gridW * Number(beadMm) / 10).toFixed(1)}×{(result.gridH * Number(beadMm) / 10).toFixed(1)}cm
+                {gridWidth >= boardCells * 3 ? '，照片和人像建议这个大小起' : gridWidth <= boardCells ? '，适合简单图案和新手' : '，卡通和梗图这个大小刚好'}
               </p>
             </div>
             ) : (
@@ -1290,6 +1616,10 @@ export default function Home() {
                 setGridWidth(58)
                 setCropRatio('0')
                 setRemoveBg(false)
+                setBgTolerance(32)
+                setAdjust(NO_ADJUST)
+                setBeadMm('5')
+                setHighlightIdx(null)
                 setTextSize(14)
                 setTextColors('bw')
                 setTextShowPixel(false)
@@ -1314,13 +1644,29 @@ export default function Home() {
                   {colorCounts.reduce((s, c) => s + c.count, 0)} 颗豆 · {colorCounts.length} 色
                 </span>
               </div>
+              <p className="mb-2 text-[11px] text-[#8B857D] dark:text-zinc-600">点一行，图纸上只亮这种颜色；再点取消</p>
               <div className="space-y-1.5 max-h-56 overflow-y-auto">
                 {colorCounts.map((bc, i) => {
                   const key = `${bc.color[0]},${bc.color[1]},${bc.color[2]}`
                   const sub = subs.get(key)
                   const paletteColor = paletteByKey.get(key)
+                  const paletteIdx = result.palette.findIndex(
+                    (c) => c.color[0] === bc.color[0] && c.color[1] === bc.color[1] && c.color[2] === bc.color[2],
+                  )
+                  const isHighlighted = highlightIdx !== null && highlightIdx === paletteIdx
                   return (
-                  <div key={i} className="flex items-center gap-2 text-xs">
+                  <button
+                    key={i}
+                    onClick={() => {
+                      if (building) return
+                      setHighlightIdx(isHighlighted ? null : paletteIdx)
+                    }}
+                    className={`flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs transition-colors ${
+                      isHighlighted
+                        ? 'bg-amber-100 ring-1 ring-amber-500 dark:bg-fuchsia-500/15 dark:ring-fuchsia-400'
+                        : 'hover:bg-[#F5F0EB] dark:hover:bg-zinc-800'
+                    }`}
+                  >
                     <span
                       className="h-4 w-4 rounded-sm border border-black/10 dark:border-white/10 shrink-0"
                       style={{ backgroundColor: `rgb(${bc.color[0]},${bc.color[1]},${bc.color[2]})` }}
@@ -1340,7 +1686,7 @@ export default function Home() {
                         />
                       </span>
                     )}
-                  </div>
+                  </button>
                   )
                 })}
               </div>
@@ -1355,7 +1701,7 @@ export default function Home() {
             dragOver
               ? 'border-amber-500 dark:border-fuchsia-500 bg-amber-50 dark:bg-fuchsia-500/10 ring-4 ring-amber-500/20'
               : 'border-[#E5E0D8] dark:border-zinc-800 bg-[#F5F0EB] dark:bg-[#12121c] shadow-[inset_0_2px_24px_rgba(120,90,40,0.08)] dark:shadow-none'
-          } ${editing ? 'pb-64' : ''}`}
+          } ${editing || building ? 'pb-64' : ''}`}
           onDragOver={(e) => {
             e.preventDefault()
             setDragOver(true)
@@ -1375,13 +1721,13 @@ export default function Home() {
             <canvas
               ref={canvasRef}
               className={`relative z-10 m-6 max-h-[70vh] max-w-[calc(100%-3rem)] select-none rounded-md shadow-[0_12px_40px_rgba(60,40,10,0.25)] ring-1 ring-black/10 dark:shadow-[0_12px_40px_rgba(0,0,0,0.6)] dark:ring-white/10 ${editing ? 'cursor-crosshair' : ''}`}
-              style={{ imageRendering: 'pixelated', touchAction: editing || cropping ? 'none' : 'auto' }}
+              style={{ imageRendering: 'pixelated', touchAction: editing || building || cropping ? 'none' : 'auto' }}
               onMouseDown={(e) => canvasPress(e.currentTarget, e.clientX, e.clientY)}
               onMouseMove={(e) => canvasDrag(e.currentTarget, e.clientX, e.clientY)}
               onMouseUp={canvasRelease}
               onMouseLeave={() => { setHoverCell(null); if (mode === 'image') setShowOriginal(false) }}
               onTouchStart={(e) => { const t0 = e.touches[0]; if (t0) canvasPress(e.currentTarget, t0.clientX, t0.clientY) }}
-              onTouchMove={(e) => { const t0 = e.touches[0]; if (t0 && (editing || cropping)) { e.preventDefault(); canvasDrag(e.currentTarget, t0.clientX, t0.clientY) } }}
+              onTouchMove={(e) => { const t0 = e.touches[0]; if (t0 && (editing || building || cropping)) { e.preventDefault(); canvasDrag(e.currentTarget, t0.clientX, t0.clientY) } }}
               onTouchEnd={canvasRelease}
               onTouchCancel={canvasRelease}
             />
@@ -1399,9 +1745,136 @@ export default function Home() {
             {editing ? '完成编辑' : editedCells ? '手动编辑 · 已修改' : '手动编辑'}
           </button>
 
+          <button
+            onClick={toggleBuilding}
+            className={`absolute left-3 top-14 z-20 flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium shadow-sm transition ${
+              building
+                ? 'border-green-600 bg-green-600 text-white dark:border-green-500 dark:bg-green-600'
+                : 'border-[#D4CDC3] bg-white/90 text-[#6B6560] hover:border-green-500 hover:text-green-700 dark:border-zinc-700 dark:bg-zinc-950/90 dark:text-zinc-300 dark:hover:border-green-500 dark:hover:text-green-300'
+            }`}
+          >
+            <Play className="h-3.5 w-3.5" />
+            {building ? '退出拼豆' : buildStats.done > 0 ? `开始拼豆 · ${Math.round((buildStats.done / Math.max(1, buildStats.total)) * 100)}%` : '开始拼豆'}
+          </button>
+
+          {highlightIdx !== null && !building && (
+            <button
+              onClick={() => setHighlightIdx(null)}
+              className="absolute right-3 top-3 z-20 flex items-center gap-1.5 rounded-full border border-amber-500 bg-amber-100 px-3 py-1.5 text-xs font-medium text-amber-800 shadow-sm dark:border-fuchsia-400 dark:bg-fuchsia-500/20 dark:text-fuchsia-200"
+            >
+              <span
+                className="h-3.5 w-3.5 rounded-sm border border-black/15"
+                style={{ backgroundColor: result.palette[highlightIdx] ? `rgb(${result.palette[highlightIdx].color[0]},${result.palette[highlightIdx].color[1]},${result.palette[highlightIdx].color[2]})` : 'transparent' }}
+              />
+              只看 {result.palette[highlightIdx]?.code ?? result.palette[highlightIdx]?.name ?? ''}
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+
           {editNotice && (
             <div className="absolute left-1/2 top-3 z-30 -translate-x-1/2 whitespace-nowrap rounded-full bg-[#1A1A1A]/85 px-4 py-1.5 text-xs text-white shadow dark:bg-white/90 dark:text-zinc-900">
               {editNotice}
+            </div>
+          )}
+
+          {building && buildIdx !== null && (
+            <div className="absolute inset-x-3 bottom-3 z-20 rounded-2xl border border-[#E5E0D8] bg-white/95 p-3 shadow-lg backdrop-blur dark:border-zinc-700 dark:bg-zinc-950/95">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="flex items-center gap-2 text-sm font-semibold text-[#1A1A1A] dark:text-zinc-100">
+                  <span
+                    className="h-5 w-5 rounded-md border border-black/15 dark:border-white/20"
+                    style={{ backgroundColor: `rgb(${result.palette[buildIdx].color[0]},${result.palette[buildIdx].color[1]},${result.palette[buildIdx].color[2]})` }}
+                  />
+                  当前色 {result.palette[buildIdx]?.code ?? result.palette[buildIdx]?.name}
+                </span>
+                <span className="text-xs text-[#6B6560] dark:text-zinc-400">
+                  本色 {(buildStats.doneByColor.get(buildIdx) ?? 0)}/{(buildQueue.find((q) => q.idx === buildIdx)?.count ?? 0)} 颗
+                </span>
+                <span className="ml-auto font-mono text-xs text-[#8B857D] dark:text-zinc-500">
+                  {hoverCell ? `列 ${hoverCell.x + 1} · 行 ${hoverCell.y + 1}` : '列 – · 行 –'}
+                </span>
+              </div>
+              <div className="mt-2.5 flex items-center gap-2">
+                <div className="h-2.5 flex-1 overflow-hidden rounded-full bg-[#F5F0EB] dark:bg-zinc-800">
+                  <div
+                    className="h-full rounded-full bg-green-500 transition-all"
+                    style={{ width: `${buildStats.total ? (buildStats.done / buildStats.total) * 100 : 0}%` }}
+                  />
+                </div>
+                <span className="text-xs font-medium text-[#6B6560] dark:text-zinc-300">
+                  {buildStats.done}/{buildStats.total} 颗 · {buildStats.total ? Math.round((buildStats.done / buildStats.total) * 100) : 0}%
+                </span>
+              </div>
+              <div className="mt-2.5 flex max-h-24 flex-wrap gap-1.5 overflow-y-auto pr-1">
+                {buildQueue.map((q) => {
+                  const doneN = buildStats.doneByColor.get(q.idx) ?? 0
+                  const complete = doneN >= q.count
+                  const c = result.palette[q.idx]
+                  const lum = c.color[0] * 0.299 + c.color[1] * 0.587 + c.color[2] * 0.114
+                  return (
+                    <button
+                      key={q.idx}
+                      onClick={() => setBuildColorIdx(q.idx)}
+                      title={`${c.code ?? c.name} ${doneN}/${q.count}`}
+                      className={`flex h-8 min-w-11 items-center justify-center gap-0.5 rounded-md border px-1 text-[10px] font-medium transition ${
+                        q.idx === buildIdx
+                          ? 'border-transparent ring-2 ring-green-600 ring-offset-1 dark:ring-green-400 dark:ring-offset-zinc-950'
+                          : 'border-black/15 hover:scale-105 dark:border-white/15'
+                      } ${complete ? 'opacity-45' : ''}`}
+                      style={{
+                        backgroundColor: `rgb(${c.color[0]},${c.color[1]},${c.color[2]})`,
+                        color: lum > 150 ? 'rgba(0,0,0,0.7)' : 'rgba(255,255,255,0.92)',
+                      }}
+                    >
+                      {complete && <Check className="h-3 w-3" />}
+                      {c.code ?? q.idx + 1}
+                    </button>
+                  )
+                })}
+              </div>
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                <button
+                  onClick={() => {
+                    const i = buildQueue.findIndex((q) => q.idx === buildIdx)
+                    const prev = buildQueue[(i - 1 + buildQueue.length) % buildQueue.length]
+                    if (prev) setBuildColorIdx(prev.idx)
+                  }}
+                  className="flex items-center gap-0.5 rounded-lg bg-[#F5F0EB] px-2.5 py-1.5 text-xs font-medium text-[#6B6560] hover:bg-[#E5E0D8] dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />上一色
+                </button>
+                <button
+                  onClick={() => {
+                    const i = buildQueue.findIndex((q) => q.idx === buildIdx)
+                    const next = buildQueue.slice(i + 1).find((q) => (buildStats.doneByColor.get(q.idx) ?? 0) < q.count)
+                      ?? buildQueue[(i + 1) % buildQueue.length]
+                    if (next) setBuildColorIdx(next.idx)
+                  }}
+                  className="flex items-center gap-0.5 rounded-lg bg-[#F5F0EB] px-2.5 py-1.5 text-xs font-medium text-[#6B6560] hover:bg-[#E5E0D8] dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
+                >
+                  下一色<ChevronRight className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  onClick={() => {
+                    const next = new Uint8Array(doneMask)
+                    for (let i = 0; i < effectiveCells.length; i++)
+                      if (effectiveCells[i] === buildIdx) next[i] = 1
+                    saveBuild(next, buildIdx)
+                  }}
+                  className="flex items-center gap-1 rounded-lg bg-green-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-green-500"
+                >
+                  <Check className="h-3.5 w-3.5" />本色拼完了
+                </button>
+                <button
+                  onClick={() => saveBuild(new Uint8Array(effectiveCells.length), buildIdx)}
+                  className="ml-auto rounded-lg px-2.5 py-1.5 text-xs text-[#8B857D] hover:bg-[#F5F0EB] hover:text-[#1A1A1A] dark:text-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                >
+                  重置进度
+                </button>
+              </div>
+              <p className="mt-2 text-[11px] text-[#8B857D] dark:text-zinc-500">
+                只亮当前色，点格子标记已拼（可拖动连标，再点取消）；进度自动存在本机浏览器，关掉页面下次接着拼。
+              </p>
             </div>
           )}
 
@@ -1446,6 +1919,18 @@ export default function Home() {
                   <Redo2 className="h-3.5 w-3.5" />
                   重做
                 </button>
+                <button
+                  onClick={() => setReplaceArmed((v) => !v)}
+                  title="把图纸里当前色的全部格子换成另一种颜色"
+                  className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    replaceArmed
+                      ? 'bg-amber-600 text-white dark:bg-fuchsia-600'
+                      : 'bg-[#F5F0EB] text-[#8B857D] hover:bg-[#E5E0D8] dark:bg-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-700'
+                  }`}
+                >
+                  <Replace className="h-3.5 w-3.5" />
+                  {replaceArmed ? '点目标色完成替换' : '整色替换'}
+                </button>
                 <span className="ml-auto flex items-center gap-2 text-xs text-[#6B6560] dark:text-zinc-400">
                   <span
                     className="h-4 w-4 rounded-sm border border-black/15 dark:border-white/20"
@@ -1471,6 +1956,21 @@ export default function Home() {
                       key={i}
                       title={`${c.code ? `${c.code} · ` : ''}${c.name}`}
                       onClick={() => {
+                        if (replaceArmed) {
+                          setReplaceArmed(false)
+                          if (i !== currentIdx) {
+                            const next = new Int16Array(effectiveCells)
+                            let changed = false
+                            for (let p = 0; p < next.length; p++)
+                              if (next[p] === currentIdx) { next[p] = i; changed = true }
+                            if (changed) {
+                              pushHistory(effectiveCells)
+                              setEditedCells(next)
+                            }
+                          }
+                          setCurrentColorIdx(i)
+                          return
+                        }
                         setCurrentColorIdx(i)
                         if (tool === 'eraser' || tool === 'picker') setTool('brush')
                       }}
@@ -1490,12 +1990,12 @@ export default function Home() {
                 })}
               </div>
               <p className="mt-2 text-[11px] text-[#8B857D] dark:text-zinc-500">
-                画笔/橡皮可拖动涂抹，填充改一整片同色，取色点空地切橡皮；改生成参数会清空手动编辑，镜像/网格/色号不会。
+                画笔/橡皮可拖动涂抹，填充改一整片同色，取色点空地切橡皮，整色替换把当前色全部换掉；改生成参数会清空手动编辑，镜像/网格/色号不会。
               </p>
             </div>
           )}
 
-          {mode === 'image' && !editing && (
+          {mode === 'image' && !editing && !building && (
           <div className="absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-[#D4CDC3] dark:border-zinc-700 bg-white/90 dark:bg-zinc-950/90 px-4 py-1.5 text-xs text-[#6B6560] dark:text-zinc-400 shadow-sm">
             <Eye className="h-3.5 w-3.5" />
             {showOriginal ? '原图' : '按住可看原图'}
