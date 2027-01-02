@@ -1,8 +1,9 @@
 // 像素化处理引擎：降采样、调色板量化、抖动算法
 
 import { MARD_COLORS } from './mard'
+import { ARTKAL_COLORS, HAMA_COLORS, PERLER_COLORS } from './palettes'
 
-export type PaletteId = 'auto' | 'mard' | 'gameboy' | 'nes' | 'gray' | 'sepia' | 'vaporwave' | 'perler'
+export type PaletteId = 'auto' | 'mard' | 'perler' | 'hama' | 'artkal' | 'gameboy' | 'nes' | 'gray' | 'sepia' | 'vaporwave'
 
 export interface BeadCount {
   color: RGB
@@ -34,6 +35,7 @@ export interface PixelOptions {
   mirror: boolean // 水平镜像（熨烫前翻转，胶带法单面熔化后正面朝外）
   cleanup: boolean // 清理孤立单豆，并入周围主导色
   gridWidth?: number // 拼豆模式目标格宽；给了就精确按此格数（pixelSize 反推会差几格）
+  lang?: 'zh' | 'en' // 自动提取色的命名语言
 }
 
 type RGB = [number, number, number]
@@ -41,7 +43,9 @@ type RGB = [number, number, number]
 export interface PaletteColor {
   name: string
   color: RGB
-  code?: string // 拼豆等品牌的色号，如 P18、P80
+  code?: string // 拼豆等品牌的色号，如 A1、H05、80-19018（Perler 完整 SKU）
+  label?: string // 格子内紧凑标注，缺省用 code；Perler SKU 太长，用末三位
+  special?: boolean // 透明/夜光/珠光等特殊色：可手动选用，不参与照片自动匹配
 }
 
 export const PALETTES: Record<Exclude<PaletteId, 'auto'>, { name: string; colors: PaletteColor[] }> = {
@@ -108,49 +112,22 @@ export const PALETTES: Record<Exclude<PaletteId, 'auto'>, { name: string; colors
   },
   perler: {
     name: '拼豆 Perler',
-    colors: [
-      { code: 'P18', name: 'Black 黑色', color: [50, 50, 52] },
-      { code: 'P01', name: 'White 白色', color: [234, 239, 238] },
-      { code: 'P17', name: 'Grey 灰色', color: [144, 148, 151] },
-      { code: 'P92', name: 'Dark Grey 深灰', color: [88, 92, 97] },
-      { code: 'P181', name: 'Light Grey 浅灰', color: [179, 186, 184] },
-      { code: 'P05', name: 'Red 红色', color: [176, 53, 60] },
-      { code: 'P961', name: 'Cherry 深红', color: [157, 43, 58] },
-      { code: 'P211', name: 'Tomato 番茄红', color: [209, 67, 55] },
-      { code: 'P04', name: 'Orange 橙色', color: [235, 123, 49] },
-      { code: 'P57', name: 'Cheddar 芝士黄', color: [251, 177, 70] },
-      { code: 'P03', name: 'Yellow 黄色', color: [231, 206, 62] },
-      { code: 'P56', name: 'Pastel Yellow 淡黄', color: [233, 226, 144] },
-      { code: 'P02', name: 'Creme 奶油', color: [225, 226, 187] },
-      { code: 'P80', name: 'Bright Green 亮绿', color: [77, 171, 100] },
-      { code: 'P10', name: 'Dark Green 深绿', color: [0, 123, 78] },
-      { code: 'P61', name: 'Kiwi Lime 青柠', color: [105, 184, 69] },
-      { code: 'P219', name: 'Fern 草绿', color: [127, 151, 26] },
-      { code: 'P08', name: 'Dark Blue 深蓝', color: [14, 80, 146] },
-      { code: 'P09', name: 'Light Blue 浅蓝', color: [39, 140, 201] },
-      { code: 'P52', name: 'Pastel Blue 淡蓝', color: [74, 156, 207] },
-      { code: 'P62', name: 'Turquoise 青蓝', color: [0, 152, 197] },
-      { code: 'P58', name: 'Toothpaste 牙膏绿', color: [150, 209, 212] },
-      { code: 'P07', name: 'Purple 紫色', color: [104, 75, 134] },
-      { code: 'P182', name: 'Lavender 淡紫', color: [175, 159, 206] },
-      { code: 'P54', name: 'Pastel Lavender 浅紫', color: [147, 127, 191] },
-      { code: 'P83', name: 'Pink 粉色', color: [212, 84, 150] },
-      { code: 'P06', name: 'Bubblegum 泡泡糖', color: [216, 114, 154] },
-      { code: 'P203', name: 'Flamingo 火烈鸟', color: [242, 175, 183] },
-      { code: 'P38', name: 'Magenta 品红', color: [224, 66, 132] },
-      { code: 'P12', name: 'Brown 棕色', color: [103, 76, 68] },
-      { code: 'P21', name: 'Light Brown 浅棕', color: [147, 104, 72] },
-      { code: 'P35', name: 'Tan 褐色', color: [197, 172, 144] },
-      { code: 'P33', name: 'Peach 肤色', color: [233, 191, 185] },
-      { code: 'P208', name: 'Toasted Marshmallow 米白', color: [222, 218, 206] },
-    ],
+    colors: PERLER_COLORS,
+  },
+  hama: {
+    name: '拼豆 Hama',
+    colors: HAMA_COLORS,
+  },
+  artkal: {
+    name: '拼豆 Artkal S',
+    colors: ARTKAL_COLORS,
   },
 }
 
 const paletteRgbCache = new Map<Exclude<PaletteId, 'auto'>, RGB[]>()
 function paletteRgbs(id: Exclude<PaletteId, 'auto'>): RGB[] {
   let v = paletteRgbCache.get(id)
-  if (!v) { v = PALETTES[id].colors.map((c) => c.color); paletteRgbCache.set(id, v) }
+  if (!v) { v = PALETTES[id].colors.filter((c) => !c.special).map((c) => c.color); paletteRgbCache.set(id, v) }
   return v
 }
 
@@ -349,7 +326,7 @@ export function pixelate(source: HTMLImageElement | HTMLCanvasElement, opts: Pix
   small.height = ph
   const sctx = small.getContext('2d')!
   let img: ImageData
-  if (opts.palette === 'mard' || opts.palette === 'perler') {
+  if (opts.palette === 'mard' || opts.palette === 'perler' || opts.palette === 'hama' || opts.palette === 'artkal') {
     img = dominantDownsample(source, pw, ph)
     sctx.putImageData(img, 0, 0)
   } else {
@@ -362,7 +339,7 @@ export function pixelate(source: HTMLImageElement | HTMLCanvasElement, opts: Pix
   // 2. 量化
   const paletteColors: PaletteColor[] =
     opts.palette === 'auto'
-      ? medianCut(img.data, opts.colorCount).map((color, i) => ({ name: `自动色 ${i + 1}`, color }))
+      ? medianCut(img.data, opts.colorCount).map((color, i) => ({ name: opts.lang === 'en' ? `Auto ${i + 1}` : `自动色 ${i + 1}`, color }))
       : PALETTES[opts.palette].colors
   // 固定调色板复用缓存的 RGB 数组，让 nearestColor 的 WeakMap 缓存跨次命中
   const palette: RGB[] =
@@ -395,7 +372,7 @@ export function pixelate(source: HTMLImageElement | HTMLCanvasElement, opts: Pix
     grid: opts.grid,
     boardGrid: opts.boardGrid,
     symbols: opts.symbols,
-    beadPalette: opts.palette === 'perler' || opts.palette === 'mard',
+    beadPalette: opts.palette === 'perler' || opts.palette === 'mard' || opts.palette === 'hama' || opts.palette === 'artkal',
   })
 
   return { canvas, colorCounts: countCells(cells, paletteColors), gridW: pw, gridH: ph, cell, cells, palette: paletteColors }
@@ -534,7 +511,7 @@ export function renderCells(
         const idx = cells[py * gridW + px]
         if (!(idx >= 0 && idx < palette.length)) continue
         const c = palette[idx].color
-        const label = palette[idx].code ?? String(idx + 1)
+        const label = palette[idx].label ?? palette[idx].code ?? String(idx + 1)
         // 字号按标签长度自适应，保证塞进格子
         const fontSize = Math.min(cell * 0.55, (cell * 0.92) / (label.length * 0.62))
         octx.font = `bold ${Math.max(6, fontSize)}px monospace`

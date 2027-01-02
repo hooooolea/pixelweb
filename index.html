@@ -5,6 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 2'%3E%3Crect width='1' height='1' fill='%23f59e0b'/%3E%3Crect x='1' width='1' height='1' fill='%23fb923c'/%3E%3Crect y='1' width='1' height='1' fill='%23facc15'/%3E%3Crect x='1' y='1' width='1' height='1' fill='%23d97706'/%3E%3C/svg%3E" />
     <link rel="canonical" href="https://ejuerz.com/pixelweb/" />
+    <!-- 双语单页：?lang=en 英文版 / ?lang=zh 中文版，hreflang 告诉搜索引擎两个版本的关系 -->
+    <link rel="alternate" hreflang="zh-CN" href="https://ejuerz.com/pixelweb/?lang=zh" />
+    <link rel="alternate" hreflang="en" href="https://ejuerz.com/pixelweb/?lang=en" />
+    <link rel="alternate" hreflang="x-default" href="https://ejuerz.com/pixelweb/" />
     <title>豆图工坊 - 照片转拼豆图纸 · MARD 色号</title>
     <meta name="description" content="免费在线把照片转成拼豆图纸：MARD 290 色真实色号、豆量采购清单、完整图纸与 A4 PDF 导出、裁剪去背景。纯本地处理，图片不上传服务器。" />
     <meta name="keywords" content="拼豆,拼豆图纸,拼豆图纸生成器,照片转拼豆,图片转拼豆图纸,MARD色号,像素画,图片转像素画,Perler,fuse beads,bead pattern,pixel art" />
@@ -28,6 +32,14 @@
     <script type="application/ld+json">
     {"@context": "https://schema.org", "@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "拼豆图纸怎么生成？", "acceptedAnswer": {"@type": "Answer", "text": "上传照片，选择图纸大小（29 格是一块标准底板），工具会自动把照片转换成一格一豆的图纸，并匹配最接近的 MARD 色号。点「下载完整图纸」就能拿到带色号和豆量清单的 PNG。"}}, {"@type": "Question", "name": "图纸上的色号能买到吗？", "acceptedAnswer": {"@type": "Answer", "text": "能。色卡数据来自开源项目 beadcolors 的 MARD 290 色，色号与市面在售的 MARD 豆子对应。屏幕色值是采样参考，实物颜色以色卡为准，建议先买小包装确认。"}}, {"@type": "Question", "name": "需要注册或付费吗？", "acceptedAnswer": {"@type": "Answer", "text": "不需要注册，核心功能免费。图片在浏览器本地处理，不上传服务器。"}}, {"@type": "Question", "name": "图纸做多大合适？", "acceptedAnswer": {"@type": "Answer", "text": "新手建议 1–2 块板（29–58 格），细节和工作量比较平衡。照片细节多、人像类建议 3 块板以上（87 格）。"}}]}
     </script>
+    <!--
+      Google AdSense 接入占位（拿到发布商 ID 后把下面这行取消注释并替换 ca-pub-XXXXXXXXXXXXXXXX）：
+      <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-XXXXXXXXXXXXXXXX" crossorigin="anonymous"></script>
+      同时在域名根目录 ejuerz.com/ads.txt 放一行：
+      google.com, pub-XXXXXXXXXXXXXXXX, DIRECT, f08c47fec0942fa0
+      注意 ads.txt 必须在根域名（skill-saas 仓库的 public/ads.txt），不是 /pixelweb/ 下面。
+      详见 README 的 AdSense 一节。切勿填假 ID。
+    -->
   </head>
   <body>
     <div id="root"></div>

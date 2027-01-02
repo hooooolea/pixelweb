@@ -54,6 +54,26 @@ npm run dev    # → http://localhost:3000
 npm run build  # → dist/
 ```
 
+## 双语与 Google AdSense 接入
+
+- 中英双语单页：`?lang=en` 英文版（默认 Perler 色卡）、`?lang=zh` 中文版（默认 MARD），
+  无参数时按 localStorage 已存选择、再按浏览器语言判定；顶栏按钮可切换并记住选择。
+- 色卡：MARD 290 / Perler 103 / Hama 91 / Artkal S 198，数据来自
+  [maxcleme/beadcolors](https://github.com/maxcleme/beadcolors)（MIT），纯透明色不参与匹配。
+- AdSense 审核需要的 About / Privacy / Contact 段落与英文 Guide、FAQ 已在页面底部
+  （锚点 `#about` `#privacy` `#contact` `#guide`）。隐私政策已如实写明本地处理、
+  localStorage，以及启用 AdSense 后 Google 可能使用 Cookie。
+
+拿到发布商 ID 后接入（两步，缺一不可）：
+
+1. 把 `index.html` 里注释掉的 AdSense script 取消注释，`ca-pub-XXXXXXXXXXXXXXXX`
+   换成真实发布商 ID；广告位单元代码按 AdSense 后台生成的片段放进页面。
+2. 在**根域名**放 `ads.txt`（一行 `google.com, pub-XXXXXXXXXXXXXXXX, DIRECT, f08c47fec0942fa0`）。
+   本站部署在 ejuerz.com/pixelweb/ 下，ads.txt 必须放在 ejuerz.com 根目录，
+   即 skill-saas 仓库的 `public/ads.txt`，放进 pixelweb 目录无效。
+
+注册 AdSense、身份验证与收款设置需站长本人完成；切勿填假发布商 ID。
+
 ## License
 
 [MIT](LICENSE) · Made by [ejuer](https://ejuerz.com)

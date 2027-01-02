@@ -41,6 +41,7 @@ import {
   X,
 } from 'lucide-react'
 import { canvasesToPdf } from '@/lib/pdf'
+import { applyLangToDocument, detectLang, persistLang, STRINGS, type Lang } from '@/lib/i18n'
 import {
   adjustImage,
   countCells,
@@ -60,16 +61,8 @@ import {
   type PixelOptions,
 } from '@/lib/pixel'
 
-const PALETTE_OPTIONS: { id: PaletteId; name: string }[] = [
-  { id: 'auto', name: '自动提取' },
-  { id: 'mard', name: `${PALETTES.mard.name}（${PALETTES.mard.colors.length} 色）` },
-  { id: 'gameboy', name: PALETTES.gameboy.name },
-  { id: 'nes', name: PALETTES.nes.name },
-  { id: 'gray', name: PALETTES.gray.name },
-  { id: 'sepia', name: PALETTES.sepia.name },
-  { id: 'vaporwave', name: PALETTES.vaporwave.name },
-  { id: 'perler', name: PALETTES.perler.name },
-]
+const PALETTE_ORDER: PaletteId[] = ['auto', 'mard', 'perler', 'hama', 'artkal', 'gameboy', 'nes', 'gray', 'sepia', 'vaporwave']
+const BEAD_PALETTES: PaletteId[] = ['mard', 'perler', 'hama', 'artkal']
 
 const DEFAULTS: PixelOptions = {
   pixelSize: 12,
@@ -123,13 +116,35 @@ export default function Home() {
   // 状态只存用户真正选的东西：上传的图片。其余（示例图、文字画布、当前 source）
   // 全部派生，避免 effect 里 setState 互相触发的级联渲染。
   const sampleImage = useMemo(() => createSampleImage(), [])
+  const [lang, setLang] = useState<Lang>(() => detectLang())
+  const t = STRINGS[lang]
+  const switchLang = (next: Lang) => {
+    setLang(next)
+    persistLang(next)
+    applyLangToDocument(next)
+    // 没手动选过品牌时，默认品牌随语言走：英文 Perler，中文 MARD
+    if (!localStorage.getItem('doutugongfang-palette-chosen')) {
+      setOpts((o) =>
+        o.palette === 'mard' || o.palette === 'perler'
+          ? { ...o, palette: next === 'en' ? 'perler' : 'mard' }
+          : o,
+      )
+    }
+  }
+  useEffect(() => {
+    applyLangToDocument(lang)
+    // 带 #about / #privacy 等锚点打开时滚到对应段落（静态站无路由）
+    const id = window.location.hash.slice(1)
+    if (id) document.getElementById(id)?.scrollIntoView()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   const [uploaded, setUploaded] = useState<{ img: HTMLImageElement; name: string } | null>(null)
   const [opts, setOpts] = useState<PixelOptions>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('doutugongfang-opts') ?? 'null')
       if (saved && typeof saved === 'object') {
         const merged = { ...DEFAULTS, ...saved }
-        const ids: PaletteId[] = ['auto', 'mard', 'gameboy', 'nes', 'gray', 'sepia', 'vaporwave', 'perler']
+        const ids: PaletteId[] = PALETTE_ORDER
         if (!ids.includes(merged.palette)) merged.palette = DEFAULTS.palette
         const clamp = (v: unknown, lo: number, hi: number, d: number) =>
           typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d
@@ -138,10 +153,14 @@ export default function Home() {
         merged.maxColors = clamp(merged.maxColors, 0, 290, DEFAULTS.maxColors)
         for (const k of ['dither', 'grid', 'boardGrid', 'symbols', 'mirror', 'cleanup'] as const)
           if (typeof merged[k] !== 'boolean') merged[k] = DEFAULTS[k]
+        // 没手动选过品牌：默认品牌随语言（英文 Perler / 中文 MARD），只动两个默认值之间
+        if (!localStorage.getItem('doutugongfang-palette-chosen') &&
+            (merged.palette === 'mard' || merged.palette === 'perler'))
+          merged.palette = detectLang() === 'en' ? 'perler' : 'mard'
         return merged
       }
     } catch { /* 忽略损坏的本地设置 */ }
-    return { ...DEFAULTS, colorCount: estimateColorCount(sampleImage) }
+    return { ...DEFAULTS, palette: detectLang() === 'en' ? 'perler' : 'mard', colorCount: estimateColorCount(sampleImage) }
   })
   const [showOriginal, setShowOriginal] = useState(false)
   const [dragOver, setDragOver] = useState(false)
@@ -318,19 +337,19 @@ export default function Home() {
     return img
   }, [rawImage, cropRatio, removeBg, cropRect, bgTolerance, deferredAdjust, blank])
   const source = mode === 'text' ? textCanvas : processedImage
-  const isBeadPalette = opts.palette === 'mard' || opts.palette === 'perler'
+  const isBeadPalette = BEAD_PALETTES.includes(opts.palette)
   const isSample = !uploaded && !blank
-  const fileName = mode === 'text' ? '文字拼豆' : blank ? '空白图纸' : (uploaded?.name ?? '示例图片')
+  const fileName = mode === 'text' ? t.fileText : blank ? t.fileBlank : (uploaded?.name ?? t.fileSample)
 
   const pixelOpts = useMemo(() => {
     if (mode === 'text') {
-      return { ...opts, pixelSize: TEXT_SCALE, colorCount: Math.min(opts.colorCount, 8) }
+      return { ...opts, lang, pixelSize: TEXT_SCALE, colorCount: Math.min(opts.colorCount, 8) }
     }
     if (isBeadPalette) {
-      return { ...opts, gridWidth }
+      return { ...opts, lang, gridWidth }
     }
-    return opts
-  }, [opts, mode, isBeadPalette, gridWidth])
+    return { ...opts, lang }
+  }, [opts, mode, isBeadPalette, gridWidth, lang])
   // 拖滑杆时 opts/gridWidth 每帧变，pixelate 是全量重算。预览走 deferred 值：
   // 拖动中 React 可丢弃中间帧、只算最新，结果与直接算一致；下载仍用即时 pixelOpts。
   // 生成参数与渲染参数分开：镜像/网格/色号/底板线只是渲染期变换，
@@ -461,7 +480,7 @@ export default function Home() {
     setPrevBase({ source, genKey })
     if (!isFirst) {
       setBaseId((id) => id + 1)
-      if (editedCells) setEditNotice('参数已变更，手动编辑已清空')
+      if (editedCells) setEditNotice(t.noticeParamsChanged)
       if (editedCells || past.length || future.length || editing || currentColorIdx !== null || hoverCell) {
         setEditedCells(null)
         setPast([])
@@ -566,7 +585,7 @@ export default function Home() {
   }
   // 替代色是 290² 量级计算，只随调色板变，别在每次渲染（含拖滑杆）时重算
   const substitutions = useMemo(
-    () => (opts.palette === 'auto' ? new Map<string, [number, number, number]>() : getSubstitutions(PALETTES[opts.palette].colors.map((c) => c.color))),
+    () => (opts.palette === 'auto' ? new Map<string, [number, number, number]>() : getSubstitutions(PALETTES[opts.palette].colors.filter((c) => !c.special).map((c) => c.color))),
     [opts.palette],
   )
 
@@ -808,7 +827,7 @@ export default function Home() {
     img.onload = () => {
       if (!img.naturalWidth || !img.naturalHeight) {
         URL.revokeObjectURL(url)
-        alert('这张图片读不出来，换一张试试（支持 JPG / PNG / WebP / GIF）')
+        alert(t.alertBadImage)
         return
       }
       setBlank(null)
@@ -818,10 +837,10 @@ export default function Home() {
     }
     img.onerror = () => {
       URL.revokeObjectURL(url)
-      alert('这张图片读不出来，换一张试试（支持 JPG / PNG / WebP / GIF）')
+      alert(t.alertBadImage)
     }
     img.src = url
-  }, [])
+  }, [t])
 
   // 空白图纸：竞品都有的从零绘制入口。透明画布进同一条生成管线，
   // 格数/调色板照常选，点「手动编辑」逐格画，导出与照片图纸一致。
@@ -831,7 +850,7 @@ export default function Home() {
     c.height = 580
     setMode('image')
     setBlank(c)
-    setEditNotice('空白图纸已创建，点「手动编辑」开始画')
+    setEditNotice(t.noticeBlankCreated)
   }
 
   const handleDrop = useCallback(
@@ -857,9 +876,9 @@ export default function Home() {
     ctx.drawImage(out0, 0, 0, out.width, out.height)
     const a = document.createElement('a')
     a.href = out.toDataURL('image/png')
-    a.download = `${fileName}-像素画.png`
+    a.download = `${fileName}-${t.filePixelSuffix}.png`
     a.click()
-  }, [fileName, exportScale, mode, textShowPixel, source, previewCanvas, editedCells])
+  }, [fileName, exportScale, mode, textShowPixel, source, previewCanvas, editedCells, t])
 
 
   // 导出完整图纸：带色号的网格图 + 图例 + 每色豆量清单，一张 PNG 照着摆、照着买
@@ -887,7 +906,7 @@ export default function Home() {
     ctx.font = 'bold 20px "PingFang SC", "Microsoft YaHei", sans-serif'
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
-    ctx.fillText(`${fileName} · 共 ${total} 颗 · ${items.length} 色 · ${beadMm}mm 豆成品约 ${(result.gridW * Number(beadMm) / 10).toFixed(1)}×${(result.gridH * Number(beadMm) / 10).toFixed(1)}cm`, 16, chartCanvas.height + 28)
+    ctx.fillText(t.chartSummary(fileName, total, items.length, beadMm, (result.gridW * Number(beadMm) / 10).toFixed(1), (result.gridH * Number(beadMm) / 10).toFixed(1)), 16, chartCanvas.height + 28)
     const colW = (out.width - 32) / cols
     items.forEach((item, idx) => {
       const x = 16 + (idx % cols) * colW
@@ -902,9 +921,9 @@ export default function Home() {
     })
     const a = document.createElement('a')
     a.href = out.toDataURL('image/png')
-    a.download = `${fileName}-拼豆图纸.png`
+    a.download = `${fileName}-${t.fileChartSuffix}.png`
     a.click()
-  }, [displayCells, result, colorCounts, opts.boardGrid, isBeadPalette, fileName, boardCells, beadMm])
+  }, [displayCells, result, colorCounts, opts.boardGrid, isBeadPalette, fileName, boardCells, beadMm, t])
 
 
   // A4 分页 PDF：第一页总览+采购清单，后面每页最多 40×40 格带色号，打印照着摆
@@ -938,18 +957,18 @@ export default function Home() {
       ctx.fillText(title, 60, 60)
       ctx.font = '24px "PingFang SC", "Microsoft YaHei", sans-serif'
       ctx.fillStyle = '#8B857D'
-      ctx.fillText('豆图工坊 ejuerz.com/pixelweb', 60, PH - 50)
+      ctx.fillText(t.pdfFooter, 60, PH - 50)
       return { c, ctx }
     }
     // 总览页
     {
-      const { c, ctx } = newPage(`${fileName} · ${gridW}×${gridH} 格 · 共 ${total} 颗 · ${beadMm}mm 豆成品约 ${(gridW * Number(beadMm) / 10).toFixed(1)}×${(gridH * Number(beadMm) / 10).toFixed(1)}cm`)
+      const { c, ctx } = newPage(t.pdfTitle(fileName, gridW, gridH, total, beadMm, (gridW * Number(beadMm) / 10).toFixed(1), (gridH * Number(beadMm) / 10).toFixed(1)))
       const scale = Math.min((PW - 120) / chartCanvas.width, 900 / chartCanvas.height)
       ctx.imageSmoothingEnabled = false
       ctx.drawImage(chartCanvas, 60, 110, chartCanvas.width * scale, chartCanvas.height * scale)
       ctx.fillStyle = '#1A1A1A'
       ctx.font = 'bold 32px "PingFang SC", "Microsoft YaHei", sans-serif'
-      ctx.fillText('采购清单', 60, 1060)
+      ctx.fillText(t.pdfShopping, 60, 1060)
       const cols = 3
       const colW = (PW - 120) / cols
       ctx.font = '26px "PingFang SC", "Microsoft YaHei", sans-serif'
@@ -967,7 +986,7 @@ export default function Home() {
     }
     // 采购清单超过总览页 45 色时续页，不能静默丢色
     for (let start = 45; start < items.length; start += 60) {
-      const { c, ctx } = newPage(`采购清单（续 ${Math.floor(start / 60) + 1}）`)
+      const { c, ctx } = newPage(t.pdfShoppingCont(Math.floor(start / 60) + 1))
       const cols = 3
       const colW = (PW - 120) / cols
       ctx.font = '26px "PingFang SC", "Microsoft YaHei", sans-serif'
@@ -989,7 +1008,7 @@ export default function Home() {
       for (let tx = 0; tx < gridW; tx += TILE) {
         const wCells = Math.min(TILE, gridW - tx)
         const hCells = Math.min(TILE, gridH - ty)
-        const { c, ctx } = newPage(`第 ${Math.floor(tx / TILE) + 1} 列 · 第 ${Math.floor(ty / TILE) + 1} 行（列 ${tx + 1}–${tx + wCells}，行 ${ty + 1}–${ty + hCells}）`)
+        const { c, ctx } = newPage(t.pdfTile(Math.floor(tx / TILE) + 1, Math.floor(ty / TILE) + 1, tx + 1, tx + wCells, ty + 1, ty + hCells))
         const scale = Math.min((PW - 120) / (wCells * cell), (PH - 240) / (hCells * cell))
         ctx.imageSmoothingEnabled = false
         ctx.drawImage(
@@ -1003,10 +1022,10 @@ export default function Home() {
     const blob = canvasesToPdf(pages)
     const a = document.createElement('a')
     a.href = URL.createObjectURL(blob)
-    a.download = `${fileName}-拼豆图纸.pdf`
+    a.download = `${fileName}-${t.fileChartSuffix}.pdf`
     a.click()
     setTimeout(() => URL.revokeObjectURL(a.href), 5000)
-  }, [displayCells, result, colorCounts, opts.boardGrid, isBeadPalette, fileName, boardCells, beadMm])
+  }, [displayCells, result, colorCounts, opts.boardGrid, isBeadPalette, fileName, boardCells, beadMm, t])
 
   // CSV 采购清单：色号/颜色名/颗数/占比，拿去对照库存或发给卖家配豆
   const downloadCsv = useCallback(() => {
@@ -1018,9 +1037,9 @@ export default function Home() {
     })
     const total = colorCounts.reduce((s, c) => s + c.count, 0)
     const csv = [
-      ['色号', '颜色名', '颗数', '占比'],
+      t.csvHeaders,
       ...rows,
-      ['合计', `${colorCounts.length} 色`, String(total), '100%'],
+      [t.csvTotal, t.csvColors(colorCounts.length), String(total), '100%'],
     ]
       .map((r) => r.map(esc).join(','))
       .join('\r\n')
@@ -1028,10 +1047,10 @@ export default function Home() {
     const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' })
     const a = document.createElement('a')
     a.href = URL.createObjectURL(blob)
-    a.download = `${fileName}-采购清单.csv`
+    a.download = `${fileName}-${t.fileCsvSuffix}.csv`
     a.click()
     setTimeout(() => URL.revokeObjectURL(a.href), 5000)
-  }, [colorCounts, result.palette, fileName])
+  }, [colorCounts, result.palette, fileName, t])
 
   const set = <K extends keyof PixelOptions>(key: K, value: PixelOptions[K]) =>
     setOpts((o) => ({ ...o, [key]: value }))
@@ -1052,22 +1071,30 @@ export default function Home() {
               <span className="bg-amber-600 dark:bg-lime-400" />
             </div>
             <div>
-              <h1 className="text-lg font-bold tracking-wide text-[#1A1A1A] dark:text-zinc-100">豆图工坊</h1>
-              <p className="text-[11px] tracking-[0.18em] text-[#8B857D] dark:text-zinc-500">拼豆图纸生成器</p>
+              <h1 className="text-lg font-bold tracking-wide text-[#1A1A1A] dark:text-zinc-100">{t.siteName}</h1>
+              <p className="text-[11px] tracking-[0.18em] text-[#8B857D] dark:text-zinc-500">{t.siteTagline}</p>
             </div>
           </div>
           <nav className="hidden items-center gap-6 text-sm text-[#6B6560] dark:text-zinc-400 md:flex">
-            <a href="#tool" className="transition hover:text-amber-700 dark:hover:text-fuchsia-300">开始做图纸</a>
-            <a href="#features" className="transition hover:text-amber-700 dark:hover:text-fuchsia-300">功能</a>
-            <a href="#faq" className="transition hover:text-amber-700 dark:hover:text-fuchsia-300">常见问题</a>
+            <a href="#tool" className="transition hover:text-amber-700 dark:hover:text-fuchsia-300">{t.navTool}</a>
+            <a href="#features" className="transition hover:text-amber-700 dark:hover:text-fuchsia-300">{t.navFeatures}</a>
+            <a href="#faq" className="transition hover:text-amber-700 dark:hover:text-fuchsia-300">{t.navFaq}</a>
+            {lang === 'en' && <a href="#guide" className="transition hover:text-amber-700 dark:hover:text-fuchsia-300">{t.navGuide}</a>}
             <a href="https://github.com/hooooolea/pixelweb" target="_blank" rel="noreferrer" className="transition hover:text-amber-700 dark:hover:text-fuchsia-300">GitHub</a>
           </nav>
           <div className="flex items-center gap-3">
-            <span className="hidden rounded-full bg-amber-100 px-2.5 py-1 text-[11px] font-medium text-amber-800 dark:bg-fuchsia-500/15 dark:text-fuchsia-300 sm:inline">免费 · 无需注册</span>
+            <span className="hidden rounded-full bg-amber-100 px-2.5 py-1 text-[11px] font-medium text-amber-800 dark:bg-fuchsia-500/15 dark:text-fuchsia-300 sm:inline">{t.freeBadge}</span>
+            <button
+              onClick={() => switchLang(lang === 'en' ? 'zh' : 'en')}
+              className="rounded-lg border border-[#E5E0D8] px-2.5 py-1.5 text-xs font-medium text-[#6B6560] transition-colors hover:border-amber-500 hover:text-amber-700 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-fuchsia-500 dark:hover:text-fuchsia-300"
+              aria-label={lang === 'en' ? '切换到中文' : 'Switch to English'}
+            >
+              {t.langToggle}
+            </button>
             <button
               onClick={toggleDark}
               className="rounded-lg p-2 text-[#8B857D] hover:text-[#1A1A1A] hover:bg-[#F5F0EB] dark:text-zinc-500 dark:hover:text-zinc-200 dark:hover:bg-zinc-800 transition-colors"
-              aria-label="切换主题"
+              aria-label={t.themeToggle}
             >
               {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
@@ -1078,31 +1105,30 @@ export default function Home() {
 
       <section className="mx-auto max-w-7xl px-4 pt-10 pb-2 text-center">
         <h2 className="text-3xl font-bold leading-tight text-[#1A1A1A] dark:text-zinc-50 sm:text-4xl">
-          照片一键变<span className="bg-gradient-to-r from-amber-600 to-orange-500 bg-clip-text text-transparent dark:from-fuchsia-400 dark:to-purple-400">拼豆图纸</span>
+          {t.heroPre}<span className="bg-gradient-to-r from-amber-600 to-orange-500 bg-clip-text text-transparent dark:from-fuchsia-400 dark:to-purple-400">{t.heroHighlight}</span>{t.heroPost}
         </h2>
         <p className="mx-auto mt-3 max-w-2xl text-sm leading-relaxed text-[#6B6560] dark:text-zinc-400 sm:text-base">
-          上传照片，自动匹配 MARD 真实色号，生成带色号和豆量清单的图纸，照着摆、照着买。
-          图片只在你的浏览器里处理，不上传服务器。
+          {t.heroSub}
         </p>
         <div className="mt-6 flex items-center justify-center gap-3">
           <button
             onClick={() => { setMode('image'); document.getElementById('tool')?.scrollIntoView({ behavior: 'smooth' }); setTimeout(() => fileInputRef.current?.click(), 450) }}
             className="rounded-xl bg-gradient-to-r from-amber-600 to-orange-500 px-6 py-3 text-sm font-semibold text-white shadow-lg shadow-amber-600/25 transition hover:brightness-110 active:scale-[0.98] dark:from-fuchsia-600 dark:to-purple-500 dark:shadow-fuchsia-600/25"
           >
-            上传照片，免费生成图纸
+            {t.heroCta}
           </button>
           <a href="#features" className="rounded-xl border border-[#E5E0D8] bg-white px-5 py-3 text-sm font-medium text-[#6B6560] transition hover:border-amber-400 hover:text-amber-700 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-300">
-            先看看功能
+            {t.heroSecondary}
           </a>
         </div>
         <div className="mt-5 flex flex-wrap items-center justify-center gap-2 text-xs">
-          {['MARD 290 色真实色号', '豆量采购清单', '完整图纸一键下载', '本地处理不上传'].map((s) => (
+          {t.heroChips.map((s) => (
             <span key={s} className="rounded-full border border-[#E5E0D8] bg-white px-3 py-1.5 text-[#6B6560] dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-400">{s}</span>
           ))}
         </div>
 
         <ol className="mx-auto mt-6 flex max-w-2xl flex-col items-center justify-center gap-2 text-sm text-[#6B6560] dark:text-zinc-400 sm:flex-row sm:gap-3">
-          {['1. 上传照片', '2. 选图纸大小', '3. 下载图纸照着摆'].map((s, i) => (
+          {t.heroSteps.map((s, i) => (
             <li key={s} className="flex items-center gap-3">
               <span className="rounded-full bg-amber-600/10 px-3.5 py-1.5 font-medium text-amber-800 dark:bg-fuchsia-500/15 dark:text-fuchsia-200">{s}</span>
               {i < 2 && <span className="hidden text-[#C9C0B2] sm:inline">→</span>}
@@ -1121,7 +1147,7 @@ export default function Home() {
               ) : (
                 <Type className="h-4 w-4 text-amber-600 dark:text-fuchsia-400" />
               )}
-              {mode === 'image' ? '照片转图纸' : '文字图纸'}
+              {mode === 'image' ? t.panelImage : t.panelText}
             </div>
             <div className="mb-4 flex gap-1 rounded-xl bg-[#F5F0EB] p-1 dark:bg-zinc-800/80">
               <button
@@ -1132,7 +1158,7 @@ export default function Home() {
                     : 'bg-[#F5F0EB] text-[#8B857D] dark:bg-zinc-800 dark:text-zinc-500'
                 }`}
               >
-                照片
+                {t.modeImage}
               </button>
               <button
                 onClick={() => setMode('text')}
@@ -1142,7 +1168,7 @@ export default function Home() {
                     : 'bg-[#F5F0EB] text-[#8B857D] dark:bg-zinc-800 dark:text-zinc-500'
                 }`}
               >
-                文字
+                {t.modeText}
               </button>
             </div>
             {mode === 'image' ? (
@@ -1153,7 +1179,7 @@ export default function Home() {
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <Upload className="mr-2 h-4 w-4" />
-                  上传照片
+                  {t.uploadPhoto}
                 </Button>
                 <input
                   ref={fileInputRef}
@@ -1167,8 +1193,7 @@ export default function Home() {
                   }}
                 />
                 <p className="mt-2 truncate text-center text-xs text-[#8B857D] dark:text-zinc-500">
-                  当前图片：{fileName}
-                  {isSample && '（可替换）'}
+                  {t.currentImage(fileName, isSample)}
                 </p>
                 <Button
                   variant="ghost"
@@ -1176,18 +1201,18 @@ export default function Home() {
                   onClick={createBlank}
                 >
                   <Pencil className="mr-1.5 h-3.5 w-3.5" />
-                  新建空白图纸，从零画
+                  {t.newBlank}
                 </Button>
                 <div className="mt-3 space-y-2.5 border-t border-[#E5E0D8] pt-3 dark:border-zinc-800">
                   <div className="flex items-center justify-between">
-                    <Label className="text-xs text-[#6B6560] dark:text-zinc-400">裁剪比例</Label>
+                    <Label className="text-xs text-[#6B6560] dark:text-zinc-400">{t.cropRatio}</Label>
                     <Select value={cropRatio} onValueChange={setCropRatio}>
                       <SelectTrigger className="h-8 w-28 rounded-lg border-[#D4CDC3] bg-[#FAF8F5] dark:border-zinc-700 dark:bg-zinc-950">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent className="rounded-lg border-[#D4CDC3] bg-white dark:border-zinc-700 dark:bg-zinc-900">
-                        <SelectItem value="0">原图</SelectItem>
-                        <SelectItem value="1">1:1 正方形</SelectItem>
+                        <SelectItem value="0">{t.cropOriginal}</SelectItem>
+                        <SelectItem value="1">{t.cropSquare}</SelectItem>
                         <SelectItem value="1.333">4:3</SelectItem>
                         <SelectItem value="0.75">3:4</SelectItem>
                         <SelectItem value="1.778">16:9</SelectItem>
@@ -1195,17 +1220,17 @@ export default function Home() {
                     </Select>
                   </div>
                   <div className="flex items-center justify-between">
-                    <Label className="text-xs text-[#6B6560] dark:text-zinc-400">框选裁剪（在图上拖动）</Label>
+                    <Label className="text-xs text-[#6B6560] dark:text-zinc-400">{t.cropDrag}</Label>
                     <Switch checked={cropping} onCheckedChange={(v) => { setCropping(v); if (v) { setEditing(false); setBuilding(false) } if (!v) setCropRect(null) }} />
                   </div>
                   <div className="flex items-center justify-between">
-                    <Label className="text-xs text-[#6B6560] dark:text-zinc-400">去除纯色背景</Label>
+                    <Label className="text-xs text-[#6B6560] dark:text-zinc-400">{t.removeBg}</Label>
                     <Switch checked={removeBg} onCheckedChange={setRemoveBg} />
                   </div>
                   {removeBg && (
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between">
-                        <Label className="text-xs text-[#6B6560] dark:text-zinc-400">背景容差</Label>
+                        <Label className="text-xs text-[#6B6560] dark:text-zinc-400">{t.bgTolerance}</Label>
                         <span className="font-mono text-xs text-amber-600 dark:text-fuchsia-400">{bgTolerance}</span>
                       </div>
                       <Slider
@@ -1215,27 +1240,27 @@ export default function Home() {
                         value={[bgTolerance]}
                         onValueChange={([v]) => setBgTolerance(v)}
                       />
-                      <p className="text-[11px] text-[#8B857D] dark:text-zinc-600">背景去不干净调大，主体被误删调小</p>
+                      <p className="text-[11px] text-[#8B857D] dark:text-zinc-600">{t.bgToleranceHint}</p>
                     </div>
                   )}
                 </div>
                 {!blank && (
                 <div className="mt-3 space-y-2.5 border-t border-[#E5E0D8] pt-3 dark:border-zinc-800">
                   <div className="flex items-center justify-between">
-                    <Label className="text-xs font-medium text-[#6B6560] dark:text-zinc-400">照片调色</Label>
+                    <Label className="text-xs font-medium text-[#6B6560] dark:text-zinc-400">{t.photoAdjust}</Label>
                     {(adjust.brightness !== 0 || adjust.contrast !== 0 || adjust.saturation !== 0) && (
                       <button
                         onClick={() => setAdjust(NO_ADJUST)}
                         className="text-[11px] text-amber-700 hover:underline dark:text-fuchsia-300"
                       >
-                        重置
+                        {t.reset}
                       </button>
                     )}
                   </div>
                   {([
-                    { key: 'brightness', label: '亮度' },
-                    { key: 'contrast', label: '对比度' },
-                    { key: 'saturation', label: '饱和度' },
+                    { key: 'brightness', label: t.brightness },
+                    { key: 'contrast', label: t.contrast },
+                    { key: 'saturation', label: t.saturation },
                   ] as const).map(({ key, label }) => (
                     <div key={key} className="space-y-1.5">
                       <div className="flex items-center justify-between">
@@ -1253,7 +1278,7 @@ export default function Home() {
                       />
                     </div>
                   ))}
-                  <p className="text-[11px] text-[#8B857D] dark:text-zinc-600">照片偏暗、偏灰时先调这里，色号匹配更准</p>
+                  <p className="text-[11px] text-[#8B857D] dark:text-zinc-600">{t.adjustHint}</p>
                 </div>
                 )}
               </>
@@ -1262,14 +1287,14 @@ export default function Home() {
                 <textarea
                   value={textInput}
                   onChange={(e) => setTextInput(e.target.value)}
-                  placeholder="输入文字，支持换行"
+                  placeholder={t.textPlaceholder}
                   rows={3}
                   maxLength={200}
                   className="w-full rounded-lg border border-[#D4CDC3] dark:border-zinc-700 bg-[#FAF8F5] dark:bg-zinc-950 px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-current resize-none text-[#1A1A1A] dark:text-zinc-100 placeholder:text-[#8B857D]"
                 />
                 <div className="mt-3 space-y-2">
                   <div className="flex items-center justify-between">
-                    <Label className="text-xs text-[#6B6560] dark:text-zinc-400">文字大小</Label>
+                    <Label className="text-xs text-[#6B6560] dark:text-zinc-400">{t.textSize}</Label>
                     <span className="font-mono text-xs text-amber-600 dark:text-fuchsia-400">{textSize}px</span>
                   </div>
                   <Slider
@@ -1281,15 +1306,15 @@ export default function Home() {
                   />
                 </div>
                 <div className="mt-3">
-                  <Label className="text-xs text-[#6B6560] dark:text-zinc-400 mb-1.5 block">文字配色</Label>
+                  <Label className="text-xs text-[#6B6560] dark:text-zinc-400 mb-1.5 block">{t.textColors}</Label>
                   <div className="grid grid-cols-3 gap-1.5">
                     {([
-                      { key: 'bw', label: '黑白', preview: ['#000','#888'] },
-                      { key: 'rainbow', label: '彩虹', preview: ['#E74C3C','#F1C40F','#2ECC71','#3498DB'] },
-                      { key: 'morandi', label: '莫兰迪', preview: ['#C2A89E','#A8B5A2','#B8A9C9','#D4A5A5'] },
-                      { key: 'contrast', label: '对比色', preview: ['#FF0000','#00FF00','#0000FF','#FF00FF'] },
-                      { key: 'candy', label: '糖果色', preview: ['#FFB3BA','#FFDFBA','#BAE1FF','#E8BAFF'] },
-                      { key: 'forest', label: '森林', preview: ['#2D5A27','#4A7C3F','#6B8E4E','#8B9E6B'] },
+                      { key: 'bw', label: t.textSchemes.bw, preview: ['#000','#888'] },
+                      { key: 'rainbow', label: t.textSchemes.rainbow, preview: ['#E74C3C','#F1C40F','#2ECC71','#3498DB'] },
+                      { key: 'morandi', label: t.textSchemes.morandi, preview: ['#C2A89E','#A8B5A2','#B8A9C9','#D4A5A5'] },
+                      { key: 'contrast', label: t.textSchemes.contrast, preview: ['#FF0000','#00FF00','#0000FF','#FF00FF'] },
+                      { key: 'candy', label: t.textSchemes.candy, preview: ['#FFB3BA','#FFDFBA','#BAE1FF','#E8BAFF'] },
+                      { key: 'forest', label: t.textSchemes.forest, preview: ['#2D5A27','#4A7C3F','#6B8E4E','#8B9E6B'] },
                     ] as const).map(({ key, label, preview }) => (
                       <button
                         key={key}
@@ -1311,7 +1336,7 @@ export default function Home() {
                   </div>
                 </div>
                 <div className="mt-3 flex items-center justify-between">
-                  <Label className="text-xs text-[#6B6560] dark:text-zinc-400">图纸预览</Label>
+                  <Label className="text-xs text-[#6B6560] dark:text-zinc-400">{t.patternPreview}</Label>
                   <Switch checked={textShowPixel} onCheckedChange={(v) => { setTextShowPixel(v); if (!v) { setEditing(false); setBuilding(false) } }} />
                 </div>
               </>
@@ -1321,19 +1346,19 @@ export default function Home() {
           <div className="space-y-5 rounded-2xl border border-[#E5E0D8] dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-5 shadow-[0_2px_16px_rgba(120,90,40,0.06)] dark:shadow-none">
             <div className="flex items-center gap-2 text-sm font-semibold text-[#6B6560] dark:text-zinc-300">
               <Sparkles className="h-4 w-4 text-amber-600 dark:text-cyan-400" />
-              图纸设置
+              {t.patternSettings}
             </div>
 
             {isBeadPalette && (
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <Label className="text-xs text-[#6B6560] dark:text-zinc-400">豆子规格</Label>
-                <span className="text-[11px] text-[#8B857D] dark:text-zinc-600">色号通用，只差尺寸</span>
+                <Label className="text-xs text-[#6B6560] dark:text-zinc-400">{t.beadSize}</Label>
+                <span className="text-[11px] text-[#8B857D] dark:text-zinc-600">{t.beadSizeHint}</span>
               </div>
               <div className="flex gap-1 rounded-xl bg-[#F5F0EB] p-1 dark:bg-zinc-800/80">
                 {([
-                  { id: '5', label: '5mm 大豆 · 29格板' },
-                  { id: '2.6', label: '2.6mm mini豆 · 52格板' },
+                  { id: '5', label: t.bead5 },
+                  { id: '2.6', label: t.bead26 },
                 ] as const).map(({ id, label }) => (
                   <button
                     key={id}
@@ -1354,9 +1379,9 @@ export default function Home() {
             {mode !== 'text' && (isBeadPalette ? (
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <Label className="text-xs text-[#6B6560] dark:text-zinc-400">图纸大小</Label>
+                <Label className="text-xs text-[#6B6560] dark:text-zinc-400">{t.patternSize}</Label>
                 <span className="font-mono text-xs text-amber-600 dark:text-fuchsia-400">
-                  {gridWidth} 格 · {Math.ceil(gridWidth / boardCells)} 块板宽
+                  {t.gridBoards(gridWidth, Math.ceil(gridWidth / boardCells))}
                 </span>
               </div>
               <Slider
@@ -1367,20 +1392,7 @@ export default function Home() {
                 onValueChange={([v]) => setGridWidth(v)}
               />
               <div className="grid grid-cols-4 gap-1.5">
-                {(beadMm === '5'
-                  ? [
-                      { n: 29, label: '钥匙扣', sub: '1板·约15cm' },
-                      { n: 58, label: '杯垫摆件', sub: '2板·约29cm' },
-                      { n: 87, label: '装饰画', sub: '3板·约44cm' },
-                      { n: 116, label: '大挂画', sub: '4板·约58cm' },
-                    ]
-                  : [
-                      { n: 26, label: '小挂件', sub: '半板·约7cm' },
-                      { n: 52, label: '杯垫摆件', sub: '1板·约14cm' },
-                      { n: 78, label: '装饰画', sub: '1.5板·约20cm' },
-                      { n: 104, label: '大挂画', sub: '2板·约27cm' },
-                    ]
-                ).map(({ n, label, sub }) => (
+                {(beadMm === '5' ? t.presets5 : t.presets26).map(({ n, label, sub }) => (
                   <button
                     key={n}
                     onClick={() => setGridWidth(n)}
@@ -1396,14 +1408,14 @@ export default function Home() {
                 ))}
               </div>
               <p className="text-[11px] text-[#8B857D] dark:text-zinc-600">
-                {boardCells} 格 = 一块{beadMm}mm 豆底板，成品约 {(result.gridW * Number(beadMm) / 10).toFixed(1)}×{(result.gridH * Number(beadMm) / 10).toFixed(1)}cm
-                {gridWidth >= boardCells * 3 ? '，照片和人像建议这个大小起' : gridWidth <= boardCells ? '，适合简单图案和新手' : '，卡通和梗图这个大小刚好'}
+                {t.boardHint(boardCells, beadMm, (result.gridW * Number(beadMm) / 10).toFixed(1), (result.gridH * Number(beadMm) / 10).toFixed(1),
+                  gridWidth >= boardCells * 3 ? t.adviceBig : gridWidth <= boardCells ? t.adviceSmall : t.adviceMid)}
               </p>
             </div>
             ) : (
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <Label className="text-xs text-[#6B6560] dark:text-zinc-400">像素块大小</Label>
+                <Label className="text-xs text-[#6B6560] dark:text-zinc-400">{t.pixelBlock}</Label>
                 <span className="font-mono text-xs text-amber-600 dark:text-fuchsia-400">{opts.pixelSize}px</span>
               </div>
               <Slider
@@ -1413,7 +1425,7 @@ export default function Home() {
                 value={[opts.pixelSize]}
                 onValueChange={([v]) => set('pixelSize', v)}
               />
-              <p className="text-[11px] text-[#8B857D] dark:text-zinc-600">越大越抽象，越小越细腻</p>
+              <p className="text-[11px] text-[#8B857D] dark:text-zinc-600">{t.pixelBlockHint}</p>
             </div>
             ))}
 
@@ -1421,11 +1433,12 @@ export default function Home() {
               <div className="flex items-center justify-between">
                 <Label className="text-xs text-[#6B6560] dark:text-zinc-400">
                   <Palette className="mr-1 inline h-3 w-3" />
-                  豆子品牌
+                  {t.brand}
                 </Label>
               </div>
               <Select value={opts.palette} onValueChange={(v) => {
                 const palette = v as PaletteId
+                try { localStorage.setItem('doutugongfang-palette-chosen', '1') } catch { /* 忽略 */ }
                 setOpts((o) => ({
                   ...o,
                   palette,
@@ -1437,9 +1450,11 @@ export default function Home() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent className="rounded-lg border-[#D4CDC3] dark:border-zinc-700 bg-white dark:bg-zinc-900">
-                  {PALETTE_OPTIONS.map((p) => (
-                    <SelectItem key={p.id} value={p.id}>
-                      {p.name}
+                  {PALETTE_ORDER.map((id) => (
+                    <SelectItem key={id} value={id}>
+                      {id === 'auto'
+                        ? t.paletteAuto
+                        : `${t.paletteNames[id]} (${PALETTES[id].colors.length})`}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -1455,7 +1470,7 @@ export default function Home() {
                     />
                   ))}
                   {activePalette.length > 48 && (
-                    <span className="text-[11px] text-[#8B857D] dark:text-zinc-500">共 {activePalette.length} 色</span>
+                    <span className="text-[11px] text-[#8B857D] dark:text-zinc-500">{t.colorsTotal(activePalette.length)}</span>
                   )}
                 </div>
               )}
@@ -1464,8 +1479,8 @@ export default function Home() {
             {opts.palette === 'auto' ? (
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <Label className="text-xs text-[#6B6560] dark:text-zinc-400">颜色数量</Label>
-                  <span className="font-mono text-xs text-amber-600 dark:text-fuchsia-400">{opts.colorCount} 色</span>
+                  <Label className="text-xs text-[#6B6560] dark:text-zinc-400">{t.colorCount}</Label>
+                  <span className="font-mono text-xs text-amber-600 dark:text-fuchsia-400">{t.colorCountValue(opts.colorCount)}</span>
                 </div>
                 <Slider
                   min={2}
@@ -1478,9 +1493,9 @@ export default function Home() {
             ) : (
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <Label className="text-xs text-[#6B6560] dark:text-zinc-400">颜色数量上限</Label>
+                  <Label className="text-xs text-[#6B6560] dark:text-zinc-400">{t.maxColors}</Label>
                   <span className="font-mono text-xs text-amber-600 dark:text-fuchsia-400">
-                    {opts.maxColors > 0 ? `${opts.maxColors} 色` : '全部'}
+                    {opts.maxColors > 0 ? t.colorCountValue(opts.maxColors) : t.maxColorsAll}
                   </span>
                 </div>
                 <Slider
@@ -1491,7 +1506,7 @@ export default function Home() {
                   onValueChange={([v]) => set('maxColors', v)}
                 />
                 <p className="text-[11px] text-[#8B857D] dark:text-zinc-600">
-                  {opts.maxColors > 0 ? `图纸最多用 ${opts.maxColors} 种颜色，买豆更省` : '不限制颜色数量'}
+                  {opts.maxColors > 0 ? t.maxColorsHint(opts.maxColors) : t.maxColorsNone}
                 </p>
               </div>
             )}
@@ -1500,7 +1515,7 @@ export default function Home() {
             <div className="flex items-center justify-between border-t border-[#E5E0D8] dark:border-zinc-800 pt-4">
               <Label className="flex items-center gap-1.5 text-xs text-[#6B6560] dark:text-zinc-400">
                 <Waves className="h-3 w-3" />
-                抖动纹理
+                {t.dither}
               </Label>
               <Switch checked={opts.dither} onCheckedChange={(v) => set('dither', v)} />
             </div>
@@ -1509,7 +1524,7 @@ export default function Home() {
             <div className="flex items-center justify-between">
               <Label className="flex items-center gap-1.5 text-xs text-[#6B6560] dark:text-zinc-400">
                 <Grid3X3 className="h-3 w-3" />
-                网格线
+                {t.gridLines}
               </Label>
               <Switch checked={opts.grid} onCheckedChange={(v) => set('grid', v)} />
             </div>
@@ -1517,16 +1532,16 @@ export default function Home() {
             <div className="flex items-center justify-between">
               <Label className="flex items-center gap-1.5 text-xs text-[#6B6560] dark:text-zinc-400">
                 <Hash className="h-3 w-3" />
-                每格标色号
+                {t.symbols}
               </Label>
               <Switch checked={opts.symbols} onCheckedChange={(v) => set('symbols', v)} />
             </div>
 
-            {(opts.palette === 'perler' || opts.palette === 'mard') && (
+            {isBeadPalette && (
               <div className="flex items-center justify-between">
                 <Label className="flex items-center gap-1.5 text-xs text-[#6B6560] dark:text-zinc-400">
                   <LayoutGrid className="h-3 w-3" />
-                  底板分界线
+                  {t.boardLines}
                 </Label>
                 <Switch checked={opts.boardGrid} onCheckedChange={(v) => set('boardGrid', v)} />
               </div>
@@ -1535,20 +1550,20 @@ export default function Home() {
             <div className="flex items-center justify-between">
               <Label className="flex items-center gap-1.5 text-xs text-[#6B6560] dark:text-zinc-400">
                 <FlipHorizontal2 className="h-3 w-3" />
-                熨烫前镜像
+                {t.mirror}
               </Label>
               <Switch checked={opts.mirror} onCheckedChange={(v) => set('mirror', v)} />
             </div>
             {opts.mirror && (
               <p className="-mt-3 text-[11px] text-[#8B857D] dark:text-zinc-600">
-                图纸已左右翻转：胶带法单面熨烫后光面朝外，图案和文字方向才是正的
+                {t.mirrorHint}
               </p>
             )}
 
             <div className="flex items-center justify-between">
               <Label className="flex items-center gap-1.5 text-xs text-[#6B6560] dark:text-zinc-400">
                 <Eraser className="h-3 w-3" />
-                清理孤立豆
+                {t.cleanup}
               </Label>
               <Switch checked={opts.cleanup} onCheckedChange={(v) => set('cleanup', v)} />
             </div>
@@ -1557,7 +1572,7 @@ export default function Home() {
           <div className="space-y-3 rounded-2xl border border-[#E5E0D8] dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-5 shadow-[0_2px_16px_rgba(120,90,40,0.06)] dark:shadow-none">
             <div className="flex items-center gap-2 text-sm font-semibold text-[#6B6560] dark:text-zinc-300">
               <Download className="h-4 w-4 text-amber-600 dark:text-lime-400" />
-              下载
+              {t.download}
             </div>
             <div className="flex gap-2">
               <Select value={exportScale} onValueChange={setExportScale}>
@@ -1575,7 +1590,7 @@ export default function Home() {
                 onClick={download}
               >
                 <Download className="mr-2 h-4 w-4" />
-                下载图片
+                {t.downloadImage}
               </Button>
             </div>
             {isBeadPalette && (
@@ -1585,7 +1600,7 @@ export default function Home() {
                 onClick={downloadChart}
               >
                 <LayoutGrid className="mr-2 h-4 w-4" />
-                下载完整图纸（色号+豆量清单）
+                {t.downloadChart}
               </Button>
             )}
             {isBeadPalette && (
@@ -1595,7 +1610,7 @@ export default function Home() {
                 onClick={downloadPdf}
               >
                 <Download className="mr-2 h-4 w-4" />
-                下载 A4 打印版 PDF（分页）
+                {t.downloadPdf}
               </Button>
             )}
             {isBeadPalette && (
@@ -1605,14 +1620,15 @@ export default function Home() {
                 onClick={downloadCsv}
               >
                 <Download className="mr-2 h-4 w-4" />
-                下载采购清单 CSV
+                {t.downloadCsv}
               </Button>
             )}
             <Button
               variant="ghost"
               className="w-full rounded-lg text-[#8B857D] dark:text-zinc-500 hover:text-[#1A1A1A] dark:hover:text-zinc-200 hover:bg-[#F5F0EB] dark:hover:bg-zinc-800"
               onClick={() => {
-                setOpts(DEFAULTS)
+                try { localStorage.removeItem('doutugongfang-palette-chosen') } catch { /* 忽略 */ }
+                setOpts({ ...DEFAULTS, palette: lang === 'en' ? 'perler' : 'mard' })
                 setGridWidth(58)
                 setCropRatio('0')
                 setRemoveBg(false)
@@ -1627,7 +1643,7 @@ export default function Home() {
               }}
             >
               <RefreshCw className="mr-2 h-3 w-3" />
-              恢复默认设置
+              {t.restoreDefaults}
             </Button>
           </div>
 
@@ -1639,12 +1655,12 @@ export default function Home() {
             return (
             <div className="rounded-2xl border border-[#E5E0D8] dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-5 shadow-[0_2px_16px_rgba(120,90,40,0.06)] dark:shadow-none">
               <div className="flex items-center gap-2 text-sm font-semibold text-[#6B6560] dark:text-zinc-300 mb-3">
-                {isAuto ? '颜色统计' : '采购清单'}
+                {isAuto ? t.colorStats : t.shoppingList}
                 <span className="ml-auto text-xs font-normal text-[#8B857D] dark:text-zinc-500">
-                  {colorCounts.reduce((s, c) => s + c.count, 0)} 颗豆 · {colorCounts.length} 色
+                  {t.beadsSummary(colorCounts.reduce((s, c) => s + c.count, 0), colorCounts.length)}
                 </span>
               </div>
-              <p className="mb-2 text-[11px] text-[#8B857D] dark:text-zinc-600">点一行，图纸上只亮这种颜色；再点取消</p>
+              <p className="mb-2 text-[11px] text-[#8B857D] dark:text-zinc-600">{t.highlightHint}</p>
               <div className="space-y-1.5 max-h-56 overflow-y-auto">
                 {colorCounts.map((bc, i) => {
                   const key = `${bc.color[0]},${bc.color[1]},${bc.color[2]}`
@@ -1679,7 +1695,7 @@ export default function Home() {
                     )}
                     {sub && (
                       <span className="ml-auto text-[#8B857D] dark:text-zinc-600 flex items-center gap-1">
-                        没货可用
+                        {t.substitute}
                         <span
                           className="h-3 w-3 rounded-sm border border-black/10 dark:border-white/10 inline-block"
                           style={{ backgroundColor: `rgb(${sub[0]},${sub[1]},${sub[2]})` }}
@@ -1742,7 +1758,7 @@ export default function Home() {
             }`}
           >
             <Pencil className="h-3.5 w-3.5" />
-            {editing ? '完成编辑' : editedCells ? '手动编辑 · 已修改' : '手动编辑'}
+            {editing ? t.editDone : editedCells ? t.editModified : t.editStart}
           </button>
 
           <button
@@ -1754,7 +1770,7 @@ export default function Home() {
             }`}
           >
             <Play className="h-3.5 w-3.5" />
-            {building ? '退出拼豆' : buildStats.done > 0 ? `开始拼豆 · ${Math.round((buildStats.done / Math.max(1, buildStats.total)) * 100)}%` : '开始拼豆'}
+            {building ? t.buildExit : buildStats.done > 0 ? t.buildStartPct(Math.round((buildStats.done / Math.max(1, buildStats.total)) * 100)) : t.buildStart}
           </button>
 
           {highlightIdx !== null && !building && (
@@ -1766,7 +1782,7 @@ export default function Home() {
                 className="h-3.5 w-3.5 rounded-sm border border-black/15"
                 style={{ backgroundColor: result.palette[highlightIdx] ? `rgb(${result.palette[highlightIdx].color[0]},${result.palette[highlightIdx].color[1]},${result.palette[highlightIdx].color[2]})` : 'transparent' }}
               />
-              只看 {result.palette[highlightIdx]?.code ?? result.palette[highlightIdx]?.name ?? ''}
+              {t.onlyShowing(result.palette[highlightIdx]?.code ?? result.palette[highlightIdx]?.name ?? '')}
               <X className="h-3.5 w-3.5" />
             </button>
           )}
@@ -1785,13 +1801,13 @@ export default function Home() {
                     className="h-5 w-5 rounded-md border border-black/15 dark:border-white/20"
                     style={{ backgroundColor: `rgb(${result.palette[buildIdx].color[0]},${result.palette[buildIdx].color[1]},${result.palette[buildIdx].color[2]})` }}
                   />
-                  当前色 {result.palette[buildIdx]?.code ?? result.palette[buildIdx]?.name}
+                  {t.currentColor(result.palette[buildIdx]?.code ?? result.palette[buildIdx]?.name ?? '')}
                 </span>
                 <span className="text-xs text-[#6B6560] dark:text-zinc-400">
-                  本色 {(buildStats.doneByColor.get(buildIdx) ?? 0)}/{(buildQueue.find((q) => q.idx === buildIdx)?.count ?? 0)} 颗
+                  {t.thisColor(buildStats.doneByColor.get(buildIdx) ?? 0, buildQueue.find((q) => q.idx === buildIdx)?.count ?? 0)}
                 </span>
                 <span className="ml-auto font-mono text-xs text-[#8B857D] dark:text-zinc-500">
-                  {hoverCell ? `列 ${hoverCell.x + 1} · 行 ${hoverCell.y + 1}` : '列 – · 行 –'}
+                  {hoverCell ? t.colRow(hoverCell.x + 1, hoverCell.y + 1) : t.colRowEmpty}
                 </span>
               </div>
               <div className="mt-2.5 flex items-center gap-2">
@@ -1802,7 +1818,7 @@ export default function Home() {
                   />
                 </div>
                 <span className="text-xs font-medium text-[#6B6560] dark:text-zinc-300">
-                  {buildStats.done}/{buildStats.total} 颗 · {buildStats.total ? Math.round((buildStats.done / buildStats.total) * 100) : 0}%
+                  {t.beadsProgress(buildStats.done, buildStats.total, buildStats.total ? Math.round((buildStats.done / buildStats.total) * 100) : 0)}
                 </span>
               </div>
               <div className="mt-2.5 flex max-h-24 flex-wrap gap-1.5 overflow-y-auto pr-1">
@@ -1827,7 +1843,7 @@ export default function Home() {
                       }}
                     >
                       {complete && <Check className="h-3 w-3" />}
-                      {c.code ?? q.idx + 1}
+                      {c.label ?? c.code ?? q.idx + 1}
                     </button>
                   )
                 })}
@@ -1841,7 +1857,7 @@ export default function Home() {
                   }}
                   className="flex items-center gap-0.5 rounded-lg bg-[#F5F0EB] px-2.5 py-1.5 text-xs font-medium text-[#6B6560] hover:bg-[#E5E0D8] dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
                 >
-                  <ChevronLeft className="h-3.5 w-3.5" />上一色
+                  <ChevronLeft className="h-3.5 w-3.5" />{t.prevColor}
                 </button>
                 <button
                   onClick={() => {
@@ -1852,7 +1868,7 @@ export default function Home() {
                   }}
                   className="flex items-center gap-0.5 rounded-lg bg-[#F5F0EB] px-2.5 py-1.5 text-xs font-medium text-[#6B6560] hover:bg-[#E5E0D8] dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
                 >
-                  下一色<ChevronRight className="h-3.5 w-3.5" />
+                  {t.nextColor}<ChevronRight className="h-3.5 w-3.5" />
                 </button>
                 <button
                   onClick={() => {
@@ -1863,17 +1879,17 @@ export default function Home() {
                   }}
                   className="flex items-center gap-1 rounded-lg bg-green-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-green-500"
                 >
-                  <Check className="h-3.5 w-3.5" />本色拼完了
+                  <Check className="h-3.5 w-3.5" />{t.colorDone}
                 </button>
                 <button
                   onClick={() => saveBuild(new Uint8Array(effectiveCells.length), buildIdx)}
                   className="ml-auto rounded-lg px-2.5 py-1.5 text-xs text-[#8B857D] hover:bg-[#F5F0EB] hover:text-[#1A1A1A] dark:text-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
                 >
-                  重置进度
+                  {t.resetProgress}
                 </button>
               </div>
               <p className="mt-2 text-[11px] text-[#8B857D] dark:text-zinc-500">
-                只亮当前色，点格子标记已拼（可拖动连标，再点取消）；进度自动存在本机浏览器，关掉页面下次接着拼。
+                {t.buildHint}
               </p>
             </div>
           )}
@@ -1882,10 +1898,10 @@ export default function Home() {
             <div className="absolute inset-x-3 bottom-3 z-20 rounded-2xl border border-[#E5E0D8] bg-white/95 p-3 shadow-lg backdrop-blur dark:border-zinc-700 dark:bg-zinc-950/95">
               <div className="flex flex-wrap items-center gap-1.5">
                 {([
-                  { id: 'brush', label: '画笔', Icon: Paintbrush },
-                  { id: 'eraser', label: '橡皮', Icon: Eraser },
-                  { id: 'fill', label: '填充', Icon: PaintBucket },
-                  { id: 'picker', label: '取色', Icon: Pipette },
+                  { id: 'brush', label: t.tools.brush, Icon: Paintbrush },
+                  { id: 'eraser', label: t.tools.eraser, Icon: Eraser },
+                  { id: 'fill', label: t.tools.fill, Icon: PaintBucket },
+                  { id: 'picker', label: t.tools.picker, Icon: Pipette },
                 ] as const).map(({ id, label, Icon }) => (
                   <button
                     key={id}
@@ -1904,24 +1920,24 @@ export default function Home() {
                 <button
                   onClick={undo}
                   disabled={!past.length}
-                  title="撤销 (Ctrl+Z)"
+                  title={t.undoTitle}
                   className="flex items-center gap-1 rounded-lg bg-[#F5F0EB] px-2.5 py-1.5 text-xs font-medium text-[#8B857D] transition-colors hover:bg-[#E5E0D8] disabled:cursor-not-allowed disabled:opacity-40 dark:bg-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-700"
                 >
                   <Undo2 className="h-3.5 w-3.5" />
-                  撤销
+                  {t.undo}
                 </button>
                 <button
                   onClick={redo}
                   disabled={!future.length}
-                  title="重做 (Shift+Ctrl+Z)"
+                  title={t.redoTitle}
                   className="flex items-center gap-1 rounded-lg bg-[#F5F0EB] px-2.5 py-1.5 text-xs font-medium text-[#8B857D] transition-colors hover:bg-[#E5E0D8] disabled:cursor-not-allowed disabled:opacity-40 dark:bg-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-700"
                 >
                   <Redo2 className="h-3.5 w-3.5" />
-                  重做
+                  {t.redo}
                 </button>
                 <button
                   onClick={() => setReplaceArmed((v) => !v)}
-                  title="把图纸里当前色的全部格子换成另一种颜色"
+                  title={t.replaceTitle}
                   className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
                     replaceArmed
                       ? 'bg-amber-600 text-white dark:bg-fuchsia-600'
@@ -1929,7 +1945,7 @@ export default function Home() {
                   }`}
                 >
                   <Replace className="h-3.5 w-3.5" />
-                  {replaceArmed ? '点目标色完成替换' : '整色替换'}
+                  {replaceArmed ? t.replaceArmed : t.replaceAll}
                 </button>
                 <span className="ml-auto flex items-center gap-2 text-xs text-[#6B6560] dark:text-zinc-400">
                   <span
@@ -1944,7 +1960,7 @@ export default function Home() {
                     {result.palette[currentIdx]?.code ?? result.palette[currentIdx]?.name ?? ''}
                   </span>
                   <span className="font-mono text-[#8B857D] dark:text-zinc-500">
-                    {hoverCell ? `列 ${hoverCell.x + 1} · 行 ${hoverCell.y + 1}` : '列 – · 行 –'}
+                    {hoverCell ? t.colRow(hoverCell.x + 1, hoverCell.y + 1) : t.colRowEmpty}
                   </span>
                 </span>
               </div>
@@ -1984,13 +2000,13 @@ export default function Home() {
                         color: lum > 150 ? 'rgba(0,0,0,0.65)' : 'rgba(255,255,255,0.9)',
                       }}
                     >
-                      {c.code ?? i + 1}
+                      {c.label ?? c.code ?? i + 1}
                     </button>
                   )
                 })}
               </div>
               <p className="mt-2 text-[11px] text-[#8B857D] dark:text-zinc-500">
-                画笔/橡皮可拖动涂抹，填充改一整片同色，取色点空地切橡皮，整色替换把当前色全部换掉；改生成参数会清空手动编辑，镜像/网格/色号不会。
+                {t.editHint}
               </p>
             </div>
           )}
@@ -1998,13 +2014,13 @@ export default function Home() {
           {mode === 'image' && !editing && !building && (
           <div className="absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-[#D4CDC3] dark:border-zinc-700 bg-white/90 dark:bg-zinc-950/90 px-4 py-1.5 text-xs text-[#6B6560] dark:text-zinc-400 shadow-sm">
             <Eye className="h-3.5 w-3.5" />
-            {showOriginal ? '原图' : '按住可看原图'}
+            {showOriginal ? t.original : t.holdOriginal}
           </div>
           )}
 
           {dragOver && (
             <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
-              <p className="font-mono text-lg font-bold text-amber-600 dark:text-fuchsia-300">松开导入照片</p>
+              <p className="font-mono text-lg font-bold text-amber-600 dark:text-fuchsia-300">{t.dropHere}</p>
             </div>
           )}
         </section>
@@ -2012,14 +2028,9 @@ export default function Home() {
 
 
       <section id="features" className="mx-auto max-w-7xl scroll-mt-24 px-4 py-12">
-        <h3 className="text-center text-2xl font-bold text-[#1A1A1A] dark:text-zinc-50">为什么用豆图工坊</h3>
+        <h3 className="text-center text-2xl font-bold text-[#1A1A1A] dark:text-zinc-50">{t.featuresTitle}</h3>
         <div className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {[
-            { title: '真实品牌色号', desc: '内置 MARD 290 色色卡，图纸上标的每个色号都能直接买到，不用对着屏幕猜颜色。' },
-            { title: '豆量采购清单', desc: '自动统计每种颜色需要多少颗，下载图纸自带清单，买豆一次买够，不多花冤枉钱。' },
-            { title: '边缘干净', desc: '主导色采样算法，每格取出现最多的颜色，照片转图纸不混黑边，成品更接近原图。' },
-            { title: '隐私安全', desc: '所有处理都在浏览器本地完成，照片不上传任何服务器，关掉页面不留痕迹。' },
-          ].map((f) => (
+          {t.features.map((f) => (
             <div key={f.title} className="rounded-2xl border border-[#E5E0D8] bg-white p-5 shadow-[0_2px_16px_rgba(120,90,40,0.06)] dark:border-zinc-800 dark:bg-zinc-900/60 dark:shadow-none">
               <h4 className="font-semibold text-[#1A1A1A] dark:text-zinc-100">{f.title}</h4>
               <p className="mt-2 text-sm leading-relaxed text-[#6B6560] dark:text-zinc-400">{f.desc}</p>
@@ -2029,14 +2040,9 @@ export default function Home() {
       </section>
 
       <section id="faq" className="mx-auto max-w-3xl scroll-mt-24 px-4 pb-14">
-        <h3 className="text-center text-2xl font-bold text-[#1A1A1A] dark:text-zinc-50">常见问题</h3>
+        <h3 className="text-center text-2xl font-bold text-[#1A1A1A] dark:text-zinc-50">{t.faqTitle}</h3>
         <div className="mt-8 space-y-3">
-          {[
-            { q: '拼豆图纸怎么生成？', a: '上传照片，选择图纸大小（29 格是一块标准底板），工具会自动把照片转换成一格一豆的图纸，并匹配最接近的 MARD 色号。点「下载完整图纸」就能拿到带色号和豆量清单的 PNG。' },
-            { q: '图纸上的色号能买到吗？', a: '能。色卡数据来自开源项目 beadcolors 的 MARD 290 色，色号与市面在售的 MARD 豆子对应。屏幕色值是采样参考，实物颜色以色卡为准，建议先买小包装确认。' },
-            { q: '需要注册或付费吗？', a: '不需要注册，核心功能免费。图片在浏览器本地处理，不上传服务器。' },
-            { q: '图纸做多大合适？', a: '新手建议 1–2 块板（29–58 格），细节和工作量比较平衡。照片细节多、人像类建议 3 块板以上（87 格）。' },
-          ].map((item) => (
+          {t.faqs.map((item) => (
             <details key={item.q} className="group rounded-2xl border border-[#E5E0D8] bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900/60">
               <summary className="cursor-pointer list-none font-medium text-[#1A1A1A] dark:text-zinc-100">{item.q}</summary>
               <p className="mt-2 text-sm leading-relaxed text-[#6B6560] dark:text-zinc-400">{item.a}</p>
@@ -2045,33 +2051,88 @@ export default function Home() {
         </div>
       </section>
 
+      {lang === 'en' && (
+        <section id="guide" className="mx-auto max-w-3xl scroll-mt-24 px-4 pb-14">
+          <h3 className="text-center text-2xl font-bold text-[#1A1A1A] dark:text-zinc-50">{t.guideTitle}</h3>
+          <div className="mt-8 space-y-8">
+            {t.guide.map((g) => (
+              <article key={g.h}>
+                <h4 className="text-lg font-semibold text-[#1A1A1A] dark:text-zinc-100">{g.h}</h4>
+                {g.ps.map((p, i) => (
+                  <p key={i} className="mt-2 text-sm leading-relaxed text-[#6B6560] dark:text-zinc-400">{p}</p>
+                ))}
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <section id="about" className="mx-auto max-w-3xl scroll-mt-24 px-4 pb-10">
+        <h3 className="text-center text-2xl font-bold text-[#1A1A1A] dark:text-zinc-50">{t.aboutTitle}</h3>
+        {t.about.map((p, i) => (
+          <p key={i} className="mt-3 text-sm leading-relaxed text-[#6B6560] dark:text-zinc-400">{p}</p>
+        ))}
+      </section>
+
+      <section id="privacy" className="mx-auto max-w-3xl scroll-mt-24 px-4 pb-10">
+        <h3 className="text-center text-2xl font-bold text-[#1A1A1A] dark:text-zinc-50">{t.privacyTitle}</h3>
+        <div className="mt-6 space-y-5">
+          {t.privacy.map((item) => (
+            <div key={item.h}>
+              <h4 className="font-semibold text-[#1A1A1A] dark:text-zinc-100">{item.h}</h4>
+              <p className="mt-1.5 text-sm leading-relaxed text-[#6B6560] dark:text-zinc-400">{item.p}</p>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section id="contact" className="mx-auto max-w-3xl scroll-mt-24 px-4 pb-14">
+        <h3 className="text-center text-2xl font-bold text-[#1A1A1A] dark:text-zinc-50">{t.contactTitle}</h3>
+        {t.contact.map((p, i) => (
+          <p key={i} className="mt-3 text-sm leading-relaxed text-[#6B6560] dark:text-zinc-400">{p}</p>
+        ))}
+      </section>
+
       {isBeadPalette && (
         <div className="fixed inset-x-0 bottom-0 z-40 border-t border-[#E5E0D8] bg-white/95 p-3 backdrop-blur dark:border-zinc-800 dark:bg-zinc-950/95 lg:hidden">
           <button
             onClick={downloadChart}
             className="w-full rounded-xl bg-gradient-to-r from-amber-600 to-orange-500 py-3 text-sm font-semibold text-white shadow-lg shadow-amber-600/25 active:scale-[0.99] dark:from-fuchsia-600 dark:to-purple-500"
           >
-            下载完整图纸（色号 + 豆量清单）
+            {t.downloadChart}
           </button>
         </div>
       )}
       <footer className="border-t border-[#E5E0D8] dark:border-zinc-800/80 py-6 pb-24 lg:pb-6 text-center text-xs text-[#8B857D] dark:text-zinc-600 space-y-1">
-        <p>豆图工坊 · 照片转拼豆图纸 · 本地处理 · 不上传服务器</p>
+        <p>{t.footerLine}</p>
         <p>
-          反馈 & 联系：<a href="mailto:ejuer_z@163.com" className="text-[#6B6560] dark:text-zinc-500 hover:text-amber-600 dark:hover:text-fuchsia-400 transition-colors">ejuer_z@163.com</a>
+          {t.footerContact}<a href="mailto:ejuer_z@163.com" className="text-[#6B6560] dark:text-zinc-500 hover:text-amber-600 dark:hover:text-fuchsia-400 transition-colors">ejuer_z@163.com</a>
           <span className="mx-2">·</span>
           <button
             className="text-[#6B6560] transition-colors hover:text-amber-600 dark:text-zinc-500 dark:hover:text-fuchsia-400"
             onClick={async () => {
-              const shareData = { title: '豆图工坊 - 照片转拼豆图纸', text: '照片一键变拼豆图纸，MARD 真实色号，带豆量清单，免费不用注册', url: 'https://ejuerz.com/pixelweb/' }
+              const shareData = { title: t.shareTitle, text: t.shareText, url: `https://ejuerz.com/pixelweb/?lang=${lang}` }
               if (navigator.share) { try { await navigator.share(shareData) } catch { /* 用户取消 */ } }
-              else { await navigator.clipboard.writeText(shareData.url); alert('链接已复制，发给朋友吧') }
+              else { await navigator.clipboard.writeText(shareData.url); alert(t.linkCopied) }
             }}
           >
-            分享给朋友
+            {t.share}
           </button>
           <span className="mx-2">·</span>
           <a href="https://ejuerz.com" className="text-[#6B6560] dark:text-zinc-500 hover:text-amber-600 dark:hover:text-fuchsia-400 transition-colors">ejuerz.com</a>
+        </p>
+        <p>
+          <a href="#about" className="text-[#6B6560] transition-colors hover:text-amber-600 dark:text-zinc-500 dark:hover:text-fuchsia-400">{t.footerAbout}</a>
+          <span className="mx-2">·</span>
+          <a href="#privacy" className="text-[#6B6560] transition-colors hover:text-amber-600 dark:text-zinc-500 dark:hover:text-fuchsia-400">{t.footerPrivacy}</a>
+          <span className="mx-2">·</span>
+          <a href="#contact" className="text-[#6B6560] transition-colors hover:text-amber-600 dark:text-zinc-500 dark:hover:text-fuchsia-400">{t.footerContactLink}</a>
+          {lang === 'en' && (
+            <>
+              <span className="mx-2">·</span>
+              <a href="#guide" className="text-[#6B6560] transition-colors hover:text-amber-600 dark:text-zinc-500 dark:hover:text-fuchsia-400">{t.footerGuide}</a>
+            </>
+          )}
         </p>
       </footer>
     </div>
